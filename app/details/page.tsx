@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { AppSidebar } from "../_components/app-sidebar";
+import { calculatePricingAdvice, type PricingAdviceData } from "../_lib/pricing-advice";
 import { calculateCurrentSellingCost, type CurrentSellingCostStatus } from "../_lib/current-selling-cost";
 import { findCurrentSellingPrice, type SellingPriceProduct } from "../_lib/current-selling-price";
 import { inferProductCostCurrency, switchProductCostCurrency, type ProductCostCurrency } from "../_lib/product-cost-currency";
@@ -233,11 +234,84 @@ function CardNumberInput({ label, value, onChange, prefix, suffix, step = "0.01"
   </label>;
 }
 
+function pricingSyncTime(value: string | null) {
+  if (!value || !Number.isFinite(Date.parse(value))) return "暂无";
+  return new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(value));
+}
+
+function pricingAdviceForRow(data: PricingAdviceData | null, product: Product | null, cost: CostRow, value: FormulaValues, currentPrice: ReturnType<typeof findCurrentSellingPrice>) {
+  const nmId = product?.nmId ?? cost.nmId;
+  if (!data || !nmId) return null;
+  const sample = data.samples[nmId];
+  const result = calculatePricingAdvice({
+    sample,
+    currentPrice,
+    advertising: data.advertising ? data.advertising.spend[nmId] ?? {} : null,
+    financeAvailable: Boolean(data.financeAt),
+    productCost: value.productCostCny,
+    handling: cost.handlingFeeCny,
+    lastMile: value.lastMileFeeCny,
+    commissionRate: cost.commissionRate,
+    activityDiscountRate: cost.activityDiscountRate,
+    targetMarginRate: cost.targetMarginRate,
+    configuredAdRate: cost.adRate,
+    exchangeRate: cost.exchangeRate,
+  });
+  const signed = sample?.signed ?? 0;
+  const abnormal = sample?.abnormal ?? 0;
+  const billed = sample?.billed ?? 0;
+  const gaps = [];
+  if (signed + abnormal < 20) gaps.push("已完结样本较少");
+  if (billed < abnormal) gaps.push("有异常单尚未核到账单");
+  if (sample?.pending) gaps.push(`${sample.pending} 单待签收`);
+  const returnStatus = !signed ? "暂无签收样本" : !data.financeAt ? "财务账单暂不可用" : billed && result.returnCostPerCase === null ? "账单币种待换算" : "暂无可核对退损账单";
+  const adStatus = !data.advertising ? "官方广告费暂不可用" : !signed ? "暂无签收样本" : "广告币种待换算";
+  return { ...result, signed, abnormal, billed, observedReturnRate: sample?.returnRate ?? null, gaps, returnStatus, adStatus };
+}
+
+type RowPricingAdvice = NonNullable<ReturnType<typeof pricingAdviceForRow>>;
+const rateLabel = (range: { min: number; max: number } | null) => {
+  if (!range) return "";
+  return range.min.toFixed(2) === range.max.toFixed(2)
+    ? `${range.min.toFixed(2)}%`
+    : `${range.min.toFixed(2)}%–${range.max.toFixed(2)}%`;
+};
+
+function ReturnAdvice({ advice }: { advice: RowPricingAdvice }) {
+  const rate = rateLabel(advice.returnRateAtCurrentPrice);
+  return <span className="pricing-advice-inline">
+    <strong>{rate ? `建议退损率 ${rate}` : advice.returnPerSigned === null ? advice.returnStatus : "待匹配人民币售价"}</strong>
+    {advice.returnPerSigned !== null && <small>每签收单预留 ¥{display(advice.returnPerSigned)}</small>}
+    <small>退货率 {advice.observedReturnRate === null ? "—" : `${advice.observedReturnRate.toFixed(2)}%`} · 签收 {advice.signed} · 已核账 {advice.billed}/{advice.abnormal}</small>
+    {advice.returnCostPerCase !== null && <small>平均每笔异常损失 ¥{display(advice.returnCostPerCase)}</small>}
+  </span>;
+}
+
+function AdAdvice({ advice }: { advice: RowPricingAdvice }) {
+  const rate = rateLabel(advice.adRateAtCurrentPrice);
+  return <span className="pricing-advice-inline">
+    <strong>{advice.adPerSigned === null ? advice.adStatus : rate ? `实绩广告率 ${rate}` : "待匹配人民币售价"}</strong>
+    {advice.adPerSigned !== null && <small>同期广告 ¥{display(advice.adSpend)} · 每签收单 ¥{display(advice.adPerSigned)}</small>}
+  </span>;
+}
+
+function PriceAdvice({ advice }: { advice: RowPricingAdvice }) {
+  const notes = [
+    advice.usingConfiguredAds ? "沿用已填广告率" : "按单品推广实绩",
+    ...advice.gaps,
+  ];
+  return <span className="pricing-advice-inline pricing-advice-result">
+    <strong>{advice.suggestedPrice === null ? "建议售价 —" : `建议售价 ¥${display(advice.suggestedPrice)}`}</strong>
+    <small>{advice.suggestedPrice !== null ? notes.join(" · ") : advice.returnPerSigned === null ? advice.returnStatus : "请检查商品成本与费率合计"}</small>
+  </span>;
+}
+
 type ProductCardViewProps = {
   rows: SheetRow[];
   loading: boolean;
   priceData: PriceData | null;
   priceError: string;
+  adviceData: PricingAdviceData | null;
   dirty: Set<string>;
   costCurrencies: Record<string, ProductCostCurrency>;
   onUpdate: (key: string, field: keyof CostRow, value: string | number) => void;
@@ -245,7 +319,7 @@ type ProductCardViewProps = {
   onEditImage: (key: string, currentUrl: string) => void;
 };
 
-function ProductCardView({ rows, loading, priceData, priceError, dirty, costCurrencies, onUpdate, onCurrencyChange, onEditImage }: ProductCardViewProps) {
+function ProductCardView({ rows, loading, priceData, priceError, adviceData, dirty, costCurrencies, onUpdate, onCurrencyChange, onEditImage }: ProductCardViewProps) {
   if (!loading && rows.length === 0) return <div className="product-card-empty"><b>没有找到符合条件的商品</b><span>请更换产品分类或清除搜索条件。</span></div>;
 
   return <div className="product-card-grid" aria-label="产品详情卡片">
@@ -260,6 +334,7 @@ function ProductCardView({ rows, loading, priceData, priceError, dirty, costCurr
         cost.exchangeRate,
       );
       const currentSellingCost = calculateCurrentSellingCost(currentSellingPrice, cost);
+      const advice = pricingAdviceForRow(adviceData, product, cost, value, currentSellingPrice);
       const currentPriceSource = currentSellingPrice
         ? currentSellingPrice.convertedToCny
           ? "WB API · ₽ 已按本行汇率换算"
@@ -307,13 +382,13 @@ function ProductCardView({ rows, loading, priceData, priceError, dirty, costCurr
 
         <section className="product-card-section"><h4><span>03</span>平台与售后费用</h4><dl className="product-card-data rate-data">
           <div className="editable"><dt>平台佣金率</dt><dd><CardNumberInput suffix="%" label={`${label} 平台佣金率`} value={cost.commissionRate} onChange={(next) => onUpdate(key, "commissionRate", next)} /><small>自动费用 ¥{display(value.commissionFeeCny)}</small></dd></div>
-          <div className="editable"><dt>广告投流率</dt><dd><CardNumberInput suffix="%" label={`${label} 广告投流率`} value={cost.adRate} onChange={(next) => onUpdate(key, "adRate", next)} /><small>自动费用 ¥{display(value.adFeeCny)}</small></dd></div>
+          <div className="editable"><dt>广告投流率</dt><dd><CardNumberInput suffix="%" label={`${label} 广告投流率`} value={cost.adRate} onChange={(next) => onUpdate(key, "adRate", next)} /><small>自动费用 ¥{display(value.adFeeCny)}</small>{advice && <AdAdvice advice={advice} />}</dd></div>
           <div className="editable"><dt>活动折扣率</dt><dd><CardNumberInput suffix="%" label={`${label} 活动折扣率`} value={cost.activityDiscountRate} onChange={(next) => onUpdate(key, "activityDiscountRate", next)} /><small>自动费用 ¥{display(value.discountFeeCny)}</small></dd></div>
-          <div className="editable"><dt>退损率</dt><dd><CardNumberInput suffix="%" label={`${label} 退损率`} value={cost.returnLossRate} onChange={(next) => onUpdate(key, "returnLossRate", next)} /><small>自动费用 ¥{display(value.returnLossFeeCny)}</small></dd></div>
+          <div className="editable"><dt>退损率</dt><dd><CardNumberInput suffix="%" label={`${label} 退损率`} value={cost.returnLossRate} onChange={(next) => onUpdate(key, "returnLossRate", next)} /><small>自动费用 ¥{display(value.returnLossFeeCny)}</small>{advice && <ReturnAdvice advice={advice} />}</dd></div>
         </dl></section>
 
         <section className="product-card-section product-card-pricing"><h4><span>04</span>价格与利润</h4><dl className="product-card-price-grid">
-          <div className="read-only"><dt>总成本 · 自动</dt><dd>¥{display(value.totalCostCny)}</dd></div><div className="read-only"><dt>参考售价 · 自动</dt><dd>¥{display(value.referencePriceCny, 0)}</dd></div><div className="recommended read-only"><dt>最终售价 · 自动</dt><dd>¥{display(value.actualSalePriceCny)}</dd><small>按目标毛利率反推</small></div><div className="live read-only"><dt>当前在售价 · WB API</dt><dd>{currentSellingPrice ? `${currencySymbol(currentSellingPrice.currency)}${displayCurrentPrice(currentSellingPrice)}` : "—"}</dd><small>{currentPriceSource}</small></div><div className={`current-cost read-only ${currentSellingCost?.status ?? "missing"}`}><dt>当前在售总成本 · 自动</dt><dd>{currentCostValue}</dd><small>{currentCostCopy}</small></div><div className="profit editable"><dt>毛利 / 目标毛利率</dt><dd><strong>¥{display(value.grossProfitCny)}</strong><CardNumberInput suffix="%" label={`${label} 目标毛利率`} value={cost.targetMarginRate} onChange={(next) => onUpdate(key, "targetMarginRate", next)} /></dd><small>修改毛利率后售价实时重算</small></div>
+          <div className="read-only"><dt>总成本 · 自动</dt><dd>¥{display(value.totalCostCny)}</dd></div><div className="read-only"><dt>参考售价 · 自动</dt><dd>¥{display(value.referencePriceCny, 0)}</dd></div><div className="recommended read-only"><dt>最终售价 · 自动</dt><dd>¥{display(value.actualSalePriceCny)}</dd><small>按目标毛利率反推</small>{advice && <PriceAdvice advice={advice} />}</div><div className="live read-only"><dt>当前在售价 · WB API</dt><dd>{currentSellingPrice ? `${currencySymbol(currentSellingPrice.currency)}${displayCurrentPrice(currentSellingPrice)}` : "—"}</dd><small>{currentPriceSource}</small></div><div className={`current-cost read-only ${currentSellingCost?.status ?? "missing"}`}><dt>当前在售总成本 · 自动</dt><dd>{currentCostValue}</dd><small>{currentCostCopy}</small></div><div className="profit editable"><dt>毛利 / 目标毛利率</dt><dd><strong>¥{display(value.grossProfitCny)}</strong><CardNumberInput suffix="%" label={`${label} 目标毛利率`} value={cost.targetMarginRate} onChange={(next) => onUpdate(key, "targetMarginRate", next)} /></dd><small>修改毛利率后售价实时重算</small></div>
         </dl></section>
 
         <footer className="product-card-foot"><label><b>备注</b><textarea aria-label={`${label} 备注`} title="点击修改" value={cost.notes} placeholder="点击填写备注" rows={1} onChange={(event) => onUpdate(key, "notes", event.target.value)} /></label><span title="更新时间由系统记录，不可手动修改"><b>更新时间 · 只读</b>{cost.updatedAt ? new Date(cost.updatedAt).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : key.startsWith("draft:") ? "尚未保存" : "未记录"}</span></footer>
@@ -335,6 +410,9 @@ export default function ProductDetailsPage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [priceData, setPriceData] = useState<PriceData | null>(null);
   const [priceError, setPriceError] = useState("");
+  const [adviceData, setAdviceData] = useState<PricingAdviceData | null>(null);
+  const [adviceLoading, setAdviceLoading] = useState(false);
+  const [adviceError, setAdviceError] = useState("");
   const [costs, setCosts] = useState<Record<string, CostRow>>({});
   const [costCurrencies, setCostCurrencies] = useState<Record<string, ProductCostCurrency>>({});
   const [loading, setLoading] = useState(true);
@@ -458,6 +536,23 @@ export default function ProductDetailsPage() {
 
   const batchOption = BATCH_FIELDS.find((option) => option.key === batchField) ?? BATCH_FIELDS[0];
   const allFilteredSelected = filteredRows.length > 0 && filteredRows.every((row) => selected.has(row.key));
+
+  async function loadPricingAdvice() {
+    setAdviceLoading(true);
+    setAdviceError("");
+    try {
+      const response = await fetch("/api/wb/pricing-advice", {
+        cache: "no-store", signal: AbortSignal.timeout(65_000),
+      });
+      const body = await response.json() as PricingAdviceData | { error?: string };
+      if (!response.ok) throw new Error("error" in body && body.error ? body.error : "定价建议暂时无法读取");
+      setAdviceData(body as PricingAdviceData);
+    } catch (reason) {
+      setAdviceError(reason instanceof Error ? reason.message : "定价建议暂时无法读取");
+    } finally {
+      setAdviceLoading(false);
+    }
+  }
 
   function refresh() {
     if (dirty.size) {
@@ -851,6 +946,18 @@ export default function ProductDetailsPage() {
             </div>
           </div>
 
+          <section className="pricing-advice-tools" aria-label="账单定价建议">
+            <div>
+              <b>账单定价建议</b>
+              <p>按近 30 个完整自然日的 FBS 订单和实际账单，计算每签收单要预留的退损和广告费。</p>
+              {adviceData && <p>统计周期 {adviceData.from} ～ {adviceData.to} · 订单读取 {pricingSyncTime(adviceData.ordersAt)} · 账单读取 {pricingSyncTime(adviceData.financeAt)}{adviceData.advertising && ` · 推广读取 ${pricingSyncTime(adviceData.advertising.syncedAt)}`}</p>}
+              {adviceData?.advertisingError && <p role="status">{adviceData.advertisingError}，建议售价沿用表内广告投流率。</p>}
+              {adviceError && <p role="alert">{adviceError}{adviceData && "，当前保留上次建议。"}</p>}
+              <details><summary>查看计算口径</summary><p>退货率按有效异常单 ÷（正常签收＋有效异常），待签收和新阶段无效取消不计入。已核对账单的净损失加本表操作费后，求每笔平均损失，再按异常单数 ÷ 正常签收数分摊。广告费按 WB 单品推广支出 ÷ 正常签收数分摊，卢布按本行汇率换算。建议售价把这两项按每单金额计入，并预留佣金、活动折扣及目标毛利。样本未结清时，数字仍会随账单变化。</p></details>
+            </div>
+            <button className="product-match-button" type="button" disabled={adviceLoading || loading} onClick={() => void loadPricingAdvice()}>{adviceLoading ? "正在读取账单和推广…" : adviceData ? "重新计算建议" : "计算建议退损率和售价"}</button>
+          </section>
+
           {viewMode === "table" ? <>
           <div className={`batch-edit-bar ${selected.size ? "active" : ""}`}>
             <div className="batch-selection-summary"><b>{selected.size}</b><span>个商品已选</span>{selected.size > 0 && <button type="button" onClick={() => setSelected(new Set())}>清除选择</button>}</div>
@@ -892,6 +999,7 @@ export default function ProductDetailsPage() {
                     cost.exchangeRate,
                   );
                   const currentSellingCost = calculateCurrentSellingCost(currentSellingPrice, cost);
+                  const advice = pricingAdviceForRow(adviceData, product, cost, value, currentSellingPrice);
                   return (
                     <Fragment key={key}>
                       <tr className={`pricing-data-row ${dirty.has(key) ? "is-dirty" : ""} ${selected.has(key) ? "is-selected" : ""} ${isDraft ? "is-new" : ""}`}>
@@ -917,15 +1025,15 @@ export default function ProductDetailsPage() {
                         <td className="formula-cell"><span className="computed-value">{display(value.lastMileFeeCny)}</span></td>
                         <td><NumberCell label={`${label} 平台佣金率`} suffix="%" value={cost.commissionRate} onChange={(next) => updateCost(key, "commissionRate", next)} /></td>
                         <td className="formula-cell"><span className="computed-value">{display(value.commissionFeeCny)}</span></td>
-                        <td><NumberCell label={`${label} 广告投流费率`} suffix="%" value={cost.adRate} onChange={(next) => updateCost(key, "adRate", next)} /></td>
+                        <td><NumberCell label={`${label} 广告投流费率`} suffix="%" value={cost.adRate} onChange={(next) => updateCost(key, "adRate", next)} />{advice && <AdAdvice advice={advice} />}</td>
                         <td className="formula-cell"><span className="computed-value">{display(value.adFeeCny)}</span></td>
                         <td><NumberCell label={`${label} 平台活动折扣率`} suffix="%" value={cost.activityDiscountRate} onChange={(next) => updateCost(key, "activityDiscountRate", next)} /></td>
                         <td className="formula-cell"><span className="computed-value">{display(value.discountFeeCny)}</span></td>
-                        <td><NumberCell label={`${label} 退损率`} suffix="%" value={cost.returnLossRate} onChange={(next) => updateCost(key, "returnLossRate", next)} /></td>
+                        <td><NumberCell label={`${label} 退损率`} suffix="%" value={cost.returnLossRate} onChange={(next) => updateCost(key, "returnLossRate", next)} />{advice && <ReturnAdvice advice={advice} />}</td>
                         <td className="formula-cell"><span className="computed-value">{display(value.returnLossFeeCny)}</span></td>
                         <td className="formula-cell total-cost"><span className="result-value">{display(value.totalCostCny)}</span></td>
                         <td className="formula-cell reference-price"><span className="result-value">{display(value.referencePriceCny, 0)}</span></td>
-                        <td className={`formula-cell actual-price ${invalid ? "formula-error" : ""}`}><span className="final-price-value"><small>¥</small>{display(value.actualSalePriceCny)}</span></td>
+                        <td className={`formula-cell actual-price ${invalid ? "formula-error" : ""}`}><span className="final-price-value"><small>¥</small>{display(value.actualSalePriceCny)}</span>{advice && <PriceAdvice advice={advice} />}</td>
                         <td className="formula-cell current-selling-price"><span className={currentSellingPrice ? "current-selling-price-value" : "current-selling-price-missing"}>{currentSellingPrice && <small>{currencySymbol(currentSellingPrice.currency)}</small>}{displayCurrentPrice(currentSellingPrice)}</span><small className="current-selling-price-source">{currentSellingPrice ? currentSellingPrice.convertedToCny ? "WB API · ₽ 已按本行汇率换算" : currentSellingPrice.priceCount > 1 ? `${currentSellingPrice.priceCount} 档规格价 · WB API` : priceData?.stale ? "上次成功同步价" : "WB API 折扣后价格" : priceError ? "价格接口暂不可用" : product ? "WB 暂未返回售价" : "未匹配 WB 商品"}</small></td>
                         <td className={`formula-cell current-selling-cost ${currentSellingCost?.status ?? "missing"}`}><span className="current-selling-cost-value">{currentSellingCost ? `¥${Math.abs(currentSellingCost.max - currentSellingCost.min) < 0.005 ? display(currentSellingCost.min) : `${display(currentSellingCost.min)}–${display(currentSellingCost.max)}`}` : "—"}</span><small>{currentSellingCost ? currentCostStatusLabel(currentSellingCost.status) : currentSellingPrice ? currentSellingPrice.currency === "CNY" ? "成本资料待补全" : "售价币种暂不能换算" : "等待当前售价"}</small></td>
                         <td className="formula-cell gross-profit"><span className="result-value">{display(value.grossProfitCny)}</span></td>
@@ -941,7 +1049,7 @@ export default function ProductDetailsPage() {
             </table>
           </div>
           <footer className="pricing-footer"><div><b>实时定价公式</b><span>基础成本 ÷（1 − 佣金 − 广告 − 折扣 − 退损 − 目标毛利率）</span></div><button className="append-product-button" onClick={() => addRowAfter(rows.at(-1)?.key ?? null)}><span>＋</span>在末尾添加产品</button></footer>
-          </> : <><ProductCardView rows={filteredRows} loading={loading} priceData={priceData} priceError={priceError} dirty={dirty} costCurrencies={costCurrencies} onUpdate={updateCost} onCurrencyChange={changeCostCurrency} onEditImage={editImageUrl} /><footer className="product-card-view-footer"><span>当前展示 <b>{filteredRows.length}</b> / {rows.length} 个产品</span><small>白色字段可直接修改，修改后点击右上角“保存修改”；平台数据与公式结果只读。</small></footer></>}
+          </> : <><ProductCardView rows={filteredRows} loading={loading} priceData={priceData} priceError={priceError} adviceData={adviceData} dirty={dirty} costCurrencies={costCurrencies} onUpdate={updateCost} onCurrencyChange={changeCostCurrency} onEditImage={editImageUrl} /><footer className="product-card-view-footer"><span>当前展示 <b>{filteredRows.length}</b> / {rows.length} 个产品</span><small>白色字段可直接修改，修改后点击右上角“保存修改”；平台数据与公式结果只读。</small></footer></>}
         </section>
       </section>
     </main>

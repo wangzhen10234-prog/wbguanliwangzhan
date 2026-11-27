@@ -1,4 +1,5 @@
 import { env } from "cloudflare:workers";
+import { summarizePricingOrders, verifiedPlatformLoss } from "../../../_lib/pricing-advice";
 import { withSyncDeadline } from "../../../_lib/sync-deadline";
 import { buildOrderCompletionIndex, completionForOrder, normalizeWbStatisticsTime } from "../../../_lib/order-completion";
 import { fbsStatusOutcome, updateFbsCompletionObservations, type FbsCompletionObservation } from "../../../_lib/fbs-completion-observations";
@@ -1241,6 +1242,79 @@ function orderFinanceMap(snapshot: FinanceRowsSnapshot) {
     if (rid) add(byRidProduct, `${rid}|${nmId}`, row);
   }
   return { byOrderProduct, byRidProduct };
+}
+
+export async function loadPricingOrderSamples(token: string, storeId: string, from: string, to: string) {
+  const [orderResult, finance] = await Promise.all([
+    loadFbsOrders(token, storeId),
+    loadFinanceRows(token, storeId).catch(() => ({ available: false, rows: [], fetchedAt: undefined })),
+  ]);
+  if (!orderResult.available || !orderResult.coverageStart || orderResult.coverageStart > from || !orderResult.fetchedAt || dayKey(orderResult.fetchedAt) < to) {
+    throw new Error("FBS 订单未覆盖所选周期");
+  }
+
+  // Only accept identities that uniquely name a product and order within the
+  // store. Orders sharing a purchase UID cannot absorb each other's rebates.
+  const byRid = new Map<string, Set<string>>();
+  const byUid = new Map<string, Set<string>>();
+  function index(map: Map<string, Set<string>>, identity: string, nmId: number, key: string) {
+    if (!identity || !nmId) return;
+    const matchKey = `${identity}|${nmId}`;
+    const matches = map.get(matchKey) ?? new Set<string>();
+    matches.add(key);
+    map.set(matchKey, matches);
+  }
+  const cohort = new Map<string, FbsOrder>();
+  for (const order of orderResult.orders) {
+    const key = fbsOrderKey(order);
+    if (!key) continue;
+    const nmId = Number(order.nmId || 0);
+    index(byRid, financeIdentity(order.rid), nmId, key);
+    index(byUid, String(order.orderUid || "").trim(), nmId, key);
+    const date = dayKey(order.createdAt);
+    if (date >= from && date <= to) cohort.set(key, order);
+  }
+
+  const evidence = new Map<string, {
+    currency: string; net: number; salesPayout: number; refundPayout: number; charges: number;
+  }>();
+  const seenRows = new Set<string>();
+  for (const row of finance.rows) {
+    const nmId = Number(row.nmId || 0);
+    const rid = financeIdentity(row.srid);
+    const uid = String(row.orderUid || "").trim();
+    const ridMatches = rid ? byRid.get(`${rid}|${nmId}`) : undefined;
+    const uidMatches = uid ? byUid.get(`${uid}|${nmId}`) : undefined;
+    const matches = ridMatches ?? uidMatches;
+    if (matches?.size !== 1) continue;
+    const [key] = matches;
+    if (uidMatches && !uidMatches.has(key)) continue;
+    const order = cohort.get(key);
+    if (!order || orderOutcome(order) !== "abnormal") continue;
+    if (financeOperationLabel(row, 0) === "推广扣款") continue;
+    const rowKey = financeRowKey(row);
+    if (seenRows.has(rowKey)) continue;
+    seenRows.add(rowKey);
+
+    const currency = String(row.currency || "").trim().toUpperCase();
+    const values = financeRowValues(row);
+    const current = evidence.get(key) ?? { currency, net: 0, salesPayout: 0, refundPayout: 0, charges: 0 };
+    if (current.currency !== currency) current.currency = "";
+    current.net += values.netPayout;
+    current.salesPayout += Math.max(0, values.forPay);
+    current.refundPayout += Math.max(0, -values.forPay);
+    current.charges += values.wbExpenses;
+    evidence.set(key, current);
+  }
+
+  const samples = summarizePricingOrders([...cohort].map(([key, order]) => ({
+    nmId: Number(order.nmId || 0),
+    outcome: orderOutcome(order),
+    supplierStatus: order.supplierStatus || "",
+    wbStatus: order.wbStatus || "",
+    platformLoss: verifiedPlatformLoss(evidence.get(key)),
+  })));
+  return { samples, ordersAt: orderResult.fetchedAt, financeAt: finance.available ? finance.fetchedAt || null : null };
 }
 
 function splitOrderFinance(finance: OrderFinance, divisor: number): OrderFinance {

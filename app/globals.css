@@ -513,3 +513,17 @@ td small { margin-top:3px; color:#b0abb5; font-size:7px; }
 .withdrawal-actions a{min-height:34px;display:inline-flex;align-items:center;padding:0 12px;color:#674bd0;border:1px solid #d9d0f7;border-radius:8px;background:#f8f5ff;font-size:9px;font-weight:750;text-decoration:none}
 @media(max-width:760px){.withdrawal-monitor-header{align-items:stretch;flex-direction:column}.withdrawal-monitor-live{min-width:0}.withdrawal-active-layout,.withdrawal-empty-layout{grid-template-columns:1fr}.withdrawal-active-summary dl,.withdrawal-start-copy dl{grid-template-columns:1fr}.withdrawal-capability-note{grid-template-columns:1fr}.withdrawal-history-list article{grid-template-columns:1fr 1fr}}
 @media(max-width:480px){.withdrawal-start-form{grid-template-columns:1fr}.withdrawal-start-form label:last-of-type,.withdrawal-start-form>button{grid-column:auto}.withdrawal-actions{display:grid}.withdrawal-actions button,.withdrawal-actions a{width:100%;justify-content:center}.withdrawal-history-list article{grid-template-columns:1fr}}
+
+.pricing-advice-tools {
+  display:flex; align-items:flex-start; justify-content:space-between; gap:12px; flex-wrap:wrap;
+  padding:14px 18px; border-top:1px solid #eee9f6; background:#fbf9ff; color:#54466d; font-size:11px; line-height:1.55;
+}
+.pricing-advice-tools b { color:#5438a4; font-size:12px; }
+.pricing-advice-tools p { margin:3px 0; max-width:720px; overflow-wrap:anywhere; }
+.pricing-advice-tools summary { width:max-content; cursor:pointer; color:#6441c8; font-weight:650; }
+.pricing-advice-tools [role="alert"] { color:#a53345; }
+.pricing-advice-inline { display:block; margin-top:5px; color:#5537a1; line-height:1.38; overflow-wrap:anywhere; }
+.pricing-advice-inline strong { display:block; font-size:10px; }
+.pricing-advice-inline small { display:block; margin:2px 0 0; color:#76698b; font-size:8px; white-space:normal; }
+.pricing-ledger-table:has(.pricing-advice-inline) col:is(.col-s,.col-w,.col-aa) { width:146px; }
+.pricing-advice-result { border-top:1px solid #ded3fa; padding-top:5px; }
