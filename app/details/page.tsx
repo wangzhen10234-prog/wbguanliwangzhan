@@ -1,6 +1,8 @@
 "use client";
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { PriceAlerts } from "./price-alerts";
+import type { ProductPriceQuote } from "../_lib/product-price-alerts";
 import { AppSidebar } from "../_components/app-sidebar";
 import { calculatePricingAdvice, type PricingAdviceData } from "../_lib/pricing-advice";
 import { calculateCurrentSellingCost, type CurrentSellingCostStatus } from "../_lib/current-selling-cost";
@@ -19,12 +21,14 @@ type Product = {
 };
 
 type DashboardData = {
+  storeId: string;
   syncedAt: string;
   syncSchedule: { nextAt: string };
   products: Product[];
 };
 
 type PriceData = {
+  storeId: string;
   syncedAt: string;
   products: SellingPriceProduct[];
   stale: boolean;
@@ -410,6 +414,8 @@ export default function ProductDetailsPage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [priceData, setPriceData] = useState<PriceData | null>(null);
   const [priceError, setPriceError] = useState("");
+  const [alertPriceWarning, setAlertPriceWarning] = useState("");
+  const [refreshingAlertPrices, setRefreshingAlertPrices] = useState(false);
   const [adviceData, setAdviceData] = useState<PricingAdviceData | null>(null);
   const [adviceLoading, setAdviceLoading] = useState(false);
   const [adviceAdsLoading, setAdviceAdsLoading] = useState(false);
@@ -462,6 +468,14 @@ export default function ProductDetailsPage() {
         return { value: body as PriceData, error: "" };
       }).catch((reason: Error) => ({ value: null, error: reason.name === "AbortError" ? "" : reason.message })),
     ]).then(([dashboardResult, productRegister, priceResult]) => {
+      if (controller.signal.aborted) return;
+      if ([dashboardResult.value, priceResult.value].some((result) => result && result.storeId !== productRegister.activeStoreId)) {
+        setError("读取时店铺发生切换，请刷新页面");
+        setPriceData(null);
+        setAdviceData(null);
+        return;
+      }
+      setAlertPriceWarning("");
       const visibleProducts = (dashboardResult.value?.products ?? []).filter((product) =>
         !matchesProductDeletion(product, productRegister.deletedProducts),
       );
@@ -531,34 +545,91 @@ export default function ProductDetailsPage() {
       if (categoryFilter !== "all" && productCategory(row) !== categoryFilter) return false;
       if (!needle) return true;
       const { cost, product } = row;
-      return [cost.sellerSku, cost.internalSku, cost.category, cost.specification, product?.name ?? "", String(product?.nmId ?? "")].some((value) => value.toLocaleLowerCase().includes(needle));
+      return [cost.sellerSku, cost.internalSku, cost.category, cost.specification, product?.name ?? "", String(product?.nmId ?? cost.nmId ?? "")].some((value) => value.toLocaleLowerCase().includes(needle));
     });
   }, [categoryFilter, query, rows]);
 
   const batchOption = BATCH_FIELDS.find((option) => option.key === batchField) ?? BATCH_FIELDS[0];
   const allFilteredSelected = filteredRows.length > 0 && filteredRows.every((row) => selected.has(row.key));
 
+  const priceQuotes = useMemo<ProductPriceQuote[]>(() => {
+    if (!activeStoreId || loading) return [];
+    const priceProducts = priceData?.storeId === activeStoreId && !priceData.stale && !alertPriceWarning ? priceData.products : [];
+    const priceById = new Map(priceProducts.map((item) => [item.nmId, item]));
+    const quotes = new Map<number, ProductPriceQuote>();
+    for (const { key, product, cost } of rows) {
+      const nmId = product?.nmId ?? cost.nmId;
+      if (!nmId || quotes.has(nmId)) continue;
+      const value = formulas(cost);
+      if (!(Number(value.productCostCny) > 0) || !value.actualSalePriceCny || !Number.isFinite(value.actualSalePriceCny)) continue;
+      const priceProduct = priceById.get(nmId);
+      const price = priceProduct ? findCurrentSellingPrice([priceProduct], { nmId }, cost.exchangeRate) : null;
+      const live = price?.currency === "CNY" ? { min: price.min, max: price.max } : null;
+      const liveAdvice = pricingAdviceForRow(adviceData?.storeId === activeStoreId && !adviceAdsLoading && !adviceLoading ? adviceData : null, product, cost, value, price);
+      const advice = liveAdvice && !liveAdvice.usingConfiguredAds ? liveAdvice.suggestedPrice : null;
+      const estimate = liveAdvice?.usingConfiguredAds ? liveAdvice.suggestedPrice : null;
+      const variableRate = cost.commissionRate + cost.adRate + cost.activityDiscountRate + cost.returnLossRate;
+      const formulaBreakEven = (Number(value.productCostCny) + cost.handlingFeeCny + value.lastMileFeeCny) / (1 - variableRate / 100);
+      quotes.set(nmId, {
+        nmId, sellerSku: cost.sellerSku || product?.sku || String(nmId), name: product?.name || "",
+        formula: value.actualSalePriceCny, advice, estimate,
+        breakEven: advice === null && estimate === null ? formulaBreakEven : liveAdvice?.breakEvenPrice ?? null,
+        live, dirty: dirty.has(key),
+      });
+    }
+    return [...quotes.values()];
+  }, [activeStoreId, adviceAdsLoading, adviceData, adviceLoading, alertPriceWarning, dirty, loading, priceData, rows]);
+
+  async function refreshAlertPrices() {
+    if (!activeStoreId) return;
+    setRefreshingAlertPrices(true);
+    try {
+      const params = new URLSearchParams({ refresh: "manual", expectedStoreId: activeStoreId });
+      const response = await fetch(`/api/wb/prices?${params}`, { cache: "no-store", signal: AbortSignal.timeout(30_000) });
+      const body = await response.json() as PriceData | { error?: string };
+      if (!response.ok || !("storeId" in body)) throw new Error("error" in body && body.error ? body.error : "WB 售价暂时无法读取");
+      if (body.storeId !== activeStoreId) throw new Error("当前店铺已切换，请刷新页面");
+      setPriceData(body);
+      setAlertPriceWarning(body.stale ? body.warning || "WB 售价暂未更新" : "");
+    } catch (reason) {
+      setAlertPriceWarning(reason instanceof Error && reason.name !== "TimeoutError" ? reason.message : "WB 售价读取超时");
+    } finally {
+      setRefreshingAlertPrices(false);
+    }
+  }
+
+  function locatePriceAlert(nmId: number) {
+    setCategoryFilter("all");
+    setQuery(String(nmId));
+    document.getElementById("product-sheet-results")?.scrollIntoView({ block: "start" });
+  }
+
   async function loadPricingAdvice() {
+    if (!activeStoreId) return;
     setAdviceLoading(true);
     setAdviceAdsLoading(true);
     setAdviceError("");
     const adsController = new AbortController();
-    const ads = fetch("/api/wb/pricing-advice?source=advertising", {
+    const adviceParams = new URLSearchParams({ expectedStoreId: activeStoreId });
+    const adsParams = new URLSearchParams({ expectedStoreId: activeStoreId, source: "advertising" });
+    const ads = fetch(`/api/wb/pricing-advice?${adsParams}`, {
       cache: "no-store", signal: AbortSignal.any([adsController.signal, AbortSignal.timeout(300_000)]),
     }).then(async (response) => {
-      const body = await response.json() as { from?: string; to?: string; advertising?: PricingAdviceData["advertising"]; error?: string };
+      const body = await response.json() as { storeId?: string; from?: string; to?: string; advertising?: PricingAdviceData["advertising"]; error?: string };
       if (!response.ok) throw new Error(body.error || "推广费用暂时无法读取");
+      if (body.storeId !== activeStoreId) throw new Error("当前店铺已切换，请刷新页面");
       return body;
     }).catch((reason) => ({
       from: undefined, to: undefined, advertising: null,
       error: reason instanceof Error && reason.name !== "TimeoutError" ? reason.message : "推广费用读取超时",
     }));
     try {
-      const response = await fetch("/api/wb/pricing-advice", {
+      const response = await fetch(`/api/wb/pricing-advice?${adviceParams}`, {
         cache: "no-store", signal: AbortSignal.timeout(65_000),
       });
       const body = await response.json() as PricingAdviceData | { error?: string };
       if (!response.ok || !("samples" in body)) throw new Error("error" in body && body.error ? body.error : "定价建议暂时无法读取");
+      if (body.storeId !== activeStoreId) throw new Error("当前店铺已切换，请刷新页面");
       setAdviceData(body);
       setAdviceLoading(false);
 
@@ -983,6 +1054,13 @@ export default function ProductDetailsPage() {
             <button className="product-match-button" type="button" disabled={adviceLoading || adviceAdsLoading || loading} onClick={() => void loadPricingAdvice()}>{adviceLoading ? "正在读取账单…" : adviceAdsLoading ? "正在核对广告费用…" : adviceData ? "重新计算建议" : "计算建议退损率和售价"}</button>
           </section>
 
+          <PriceAlerts
+            key={activeStoreId} storeId={activeStoreId} quotes={priceQuotes} loading={loading}
+            liveUpdated={priceData?.syncedAt ? pricingSyncTime(priceData.syncedAt) : ""}
+            priceWarning={alertPriceWarning || priceError || (priceData?.stale ? priceData.warning : "")}
+            refreshing={refreshingAlertPrices} onRefresh={() => void refreshAlertPrices()} onLocate={locatePriceAlert}
+          />
+          <div id="product-sheet-results" />
           {viewMode === "table" ? <>
           <div className={`batch-edit-bar ${selected.size ? "active" : ""}`}>
             <div className="batch-selection-summary"><b>{selected.size}</b><span>个商品已选</span>{selected.size > 0 && <button type="button" onClick={() => setSelected(new Set())}>清除选择</button>}</div>

@@ -2024,6 +2024,7 @@ export async function GET(request: Request) {
     });
     return json({
       source: "wildberries",
+      storeId: store.id,
       syncedAt: new Date().toISOString(),
       syncSchedule: {
         timezone: "Asia/Shanghai",

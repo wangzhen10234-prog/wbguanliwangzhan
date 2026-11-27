@@ -98,21 +98,25 @@ export async function GET(request: Request) {
   const store = await resolveWbStore(request, env);
   if (!store.token) return json({ error: "当前店铺未配置 WB API" }, 503);
 
+  const params = new URL(request.url).searchParams;
+  const expectedStoreId = params.get("expectedStoreId");
+  if (expectedStoreId && expectedStoreId !== store.id) return json({ error: "当前店铺已切换，请刷新产品详情" }, 409);
+
   // Use closed WB reporting days. The same nominal order dates are used by the
   // FBS sales and product-analysis pages.
   const wbToday = new Date(Date.now() + 3 * 3_600_000).toISOString().slice(0, 10);
   const to = marketShiftDate(wbToday, -1);
   const from = marketShiftDate(to, -29);
-  if (new URL(request.url).searchParams.get("source") === "advertising") {
+  if (params.get("source") === "advertising") {
     try {
-      return json({ from, to, advertising: await loadAds(store.token, store.id, from, to) });
+      return json({ storeId: store.id, from, to, advertising: await loadAds(store.token, store.id, from, to) });
     } catch (error) {
       return json({ error: error instanceof Error ? error.message : "广告费用暂不可用" }, 503);
     }
   }
   try {
     const orders = await loadPricingOrderSamples(store.token, store.id, from, to);
-    return json({ from, to, ...orders, advertising: null, advertisingError: "" } satisfies PricingAdviceData);
+    return json({ storeId: store.id, from, to, ...orders, advertising: null, advertisingError: "" } satisfies PricingAdviceData);
   } catch {
     return json({ error: "近期 FBS 订单暂未完整读取，请在销售状况页同步后重试" }, 503);
   }

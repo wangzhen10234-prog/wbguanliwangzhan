@@ -39,7 +39,12 @@ test("pricing advertising reads every batch and never reports a partial total as
     },
   };
   runInNewContext(compiled, context);
-  const request = new Request("https://example.test/api/wb/pricing-advice?source=advertising");
+  for (const query of ["expectedStoreId=other", "expectedStoreId=other&source=advertising"]) {
+    const mismatched = await context.exports.GET(new Request(`https://example.test/api/wb/pricing-advice?${query}`));
+    assert.equal(mismatched.status, 409);
+  }
+  assert.equal(calls.length, 0);
+  const request = new Request("https://example.test/api/wb/pricing-advice?source=advertising&expectedStoreId=test");
   const unavailable = await context.exports.GET(request);
   assert.equal(unavailable.status, 503);
   assert.equal(values.size, 0);
@@ -47,6 +52,7 @@ test("pricing advertising reads every batch and never reports a partial total as
   const response = await context.exports.GET(request);
   assert.equal(response.status, 200);
   const result = await response.json();
+  assert.equal(result.storeId, "test");
   assert.equal(result.advertising.spend[8006].CNY, 106);
   assert.deepEqual(calls.map((ids) => ids.length), [50, 3, 50, 3]);
   assert.equal(values.size, 1);

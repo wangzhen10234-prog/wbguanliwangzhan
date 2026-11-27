@@ -238,8 +238,11 @@ export async function GET(request: Request) {
     const store = await resolveWbStore(request, env);
     const token = store.token;
     if (!token) return json({ error: "当前店铺的 WB API 密钥尚未配置" }, 503);
-    const manual = new URL(request.url).searchParams.get("refresh") === "manual";
-    return json(await loadSnapshot(token, store.id, manual));
+    const params = new URL(request.url).searchParams;
+    const expectedStoreId = params.get("expectedStoreId");
+    if (expectedStoreId && expectedStoreId !== store.id) return json({ error: "当前店铺已切换，请刷新页面" }, 409);
+    const manual = params.get("refresh") === "manual";
+    return json({ ...await loadSnapshot(token, store.id, manual), storeId: store.id });
   } catch (error) {
     const status = Number((error as WorkerError).status || 0);
     if (status === 401) return json({ error: "WB API 密钥无效，无法读取价格" }, 502);

@@ -22,6 +22,7 @@ export type PricingSample = {
 };
 
 export type PricingAdviceData = {
+  storeId: string;
   from: string;
   to: string;
   ordersAt: string | null;
@@ -121,14 +122,19 @@ export function calculatePricingAdvice({
     return { min: amount / currentPrice.max * 100, max: amount / currentPrice.min * 100 };
   }
 
-  const denominator = 1 - (commissionRate + activityDiscountRate + targetMarginRate + (adPerSigned === null ? configuredAdRate : 0)) / 100;
-  const suggestedPrice = returnPerSigned !== null && productCost !== null && productCost > 0 && denominator > 0
-    ? Math.ceil(((productCost + handling + lastMile + returnPerSigned + (adPerSigned ?? 0)) / denominator) * 100 - 1e-8) / 100
+  const variableRate = commissionRate + activityDiscountRate + (adPerSigned === null ? configuredAdRate : 0);
+  const fixedCost = returnPerSigned !== null && productCost !== null && productCost > 0
+    ? productCost + handling + lastMile + returnPerSigned + (adPerSigned ?? 0)
     : null;
+  const denominator = 1 - (variableRate + targetMarginRate) / 100;
+  const suggestedPrice = fixedCost !== null && denominator > 0
+    ? Math.ceil(fixedCost / denominator * 100 - 1e-8) / 100
+    : null;
+  const breakEvenPrice = fixedCost !== null && variableRate < 100 ? fixedCost / (1 - variableRate / 100) : null;
 
   return {
     returnCostPerCase, returnPerSigned, adSpend: signedAdSpend, adPerSigned,
     returnRateAtCurrentPrice: rates(returnPerSigned), adRateAtCurrentPrice: rates(adPerSigned),
-    suggestedPrice, usingConfiguredAds: adPerSigned === null,
+    suggestedPrice, breakEvenPrice, usingConfiguredAds: adPerSigned === null,
   };
 }
