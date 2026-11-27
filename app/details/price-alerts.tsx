@@ -21,6 +21,7 @@ export function PriceAlerts({ storeId, quotes, loading, liveUpdated, priceWarnin
 }) {
   const key = priceAlertStorageKey(storeId);
   const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState<"all" | "changes" | "loss">("all");
   const [baseline, setBaseline] = useState<PriceBaselines>({});
   const [storageReady, setStorageReady] = useState(false);
   const [storageFailed, setStorageFailed] = useState(false);
@@ -47,7 +48,11 @@ export function PriceAlerts({ storeId, quotes, loading, liveUpdated, priceWarnin
   }, [baseline, key, loading, quotes, storageReady]);
 
   const alerts = useMemo(() => collectPriceAlerts(quotes, baseline), [quotes, baseline]);
-  const changes = alerts.filter((alert) => alert.changes.length).length;
+  const changed = alerts.filter((alert) => alert.changes.length);
+  const losses = alerts.filter((alert) => alert.loss);
+  const visibleAlerts = filter === "changes" ? changed : filter === "loss" ? losses : alerts;
+  const emptyMessage = loading ? "正在核对商品资料…" : !quotes.length ? "暂无已匹配且成本完整的商品。"
+    : filter === "changes" ? "暂无待查看的计算价变动。" : filter === "loss" ? "暂无低于保本价的商品。" : "暂无异常价格变动。";
 
   function acknowledge(alert: (typeof alerts)[number]) {
     const id = String(alert.nmId);
@@ -67,7 +72,7 @@ export function PriceAlerts({ storeId, quotes, loading, liveUpdated, priceWarnin
           <span className={alerts.length ? "has-alerts" : ""} aria-live="polite">{loading ? "核对中" : `${alerts.length} 个商品`}</span>
           <span className="price-alerts-chevron" aria-hidden="true">{open ? "⌃" : "⌄"}</span>
         </button>
-        {changes > 0 && <small>{changes} 个计算价有变化</small>}
+        {changed.length > 0 && <small>{changed.length} 个计算价有变化</small>}
       </header>
       {open && <div id="product-price-alert-list" className="price-alerts-body">
         <div className="price-alerts-controls">
@@ -79,8 +84,13 @@ export function PriceAlerts({ storeId, quotes, loading, liveUpdated, priceWarnin
           </div>
           <button type="button" className="product-match-button" disabled={loading || refreshing} onClick={onRefresh}>{refreshing ? "正在读取 WB 售价…" : "同步 WB 售价"}</button>
         </div>
-        {alerts.length ? <ul className="price-alerts-list">
-          {alerts.map((alert) => <li key={alert.nmId}>
+        <div className="price-alert-filters" role="group" aria-label="按提醒类型筛选">
+          <button type="button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部提醒 {alerts.length}</button>
+          <button type="button" aria-pressed={filter === "changes"} onClick={() => setFilter("changes")}>只看计算价变动 {changed.length}</button>
+          <button type="button" aria-pressed={filter === "loss"} onClick={() => setFilter("loss")}>低于保本 {losses.length}</button>
+        </div>
+        {visibleAlerts.length ? <ul className="price-alerts-list">
+          {visibleAlerts.map((alert) => <li key={alert.nmId}>
             <div className="price-alert-product">
               <strong>{alert.sellerSku}</strong>
               <small title={alert.name}>WB {alert.nmId}{alert.dirty && " · 有未保存修改"}</small>
@@ -97,7 +107,7 @@ export function PriceAlerts({ storeId, quotes, loading, liveUpdated, priceWarnin
               {!!alert.changes.length && <button type="button" disabled={alert.dirty} title={alert.dirty ? "保存本行后可标记计算价已查看" : undefined} onClick={() => acknowledge(alert)}>价格变动已查看</button>}
             </div>
           </li>)}
-        </ul> : <p className="price-alerts-empty">{loading ? "正在核对商品资料…" : quotes.length ? "暂无异常价格变动。" : "暂无已匹配且成本完整的商品。"}</p>}
+        </ul> : <p className="price-alerts-empty">{emptyMessage}</p>}
       </div>}
     </section>
   );

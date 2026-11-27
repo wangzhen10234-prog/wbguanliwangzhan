@@ -557,3 +557,7 @@ td small { margin-top:3px; color:#b0abb5; font-size:7px; }
 .price-alerts-empty { color:#7c6e7d; margin:8px 0 0; }
 #product-sheet-results { scroll-margin-top:14px; }
 @media(max-width:760px) { .price-alerts-list li { grid-template-columns:1fr; gap:4px; }.price-alert-actions { justify-content:flex-start; } }
+
+.price-alert-filters { display:flex; gap:6px; flex-wrap:wrap; padding-top:4px; }
+.price-alert-filters button { border:1px solid #e8ded7; background:#fff; color:#745c5a; border-radius:6px; padding:4px 8px; }
+.price-alert-filters button[aria-pressed="true"] { border-color:#efc8ae; background:#fbeddf; color:#883e24; font-weight:700; }
