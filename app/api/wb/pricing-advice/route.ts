@@ -9,6 +9,8 @@ type AdData = NonNullable<PricingAdviceData["advertising"]>;
 type AdGroup = { status?: number; count?: number; advert_list?: { advertId?: number }[] };
 type AdRow = { advertId?: number; nmId?: number; date?: string; currency?: string; sum?: number; placement?: string; conversionType?: string };
 const AD_CACHE_MS = 2 * 60 * 60_000;
+const MAX_CAMPAIGNS_PER_BATCH = 50;
+const AD_REQUEST_INTERVAL_MS = 21_000;
 const pendingAds = new Map<string, Promise<AdData>>();
 
 function json(value: unknown, status = 200) {
@@ -45,19 +47,24 @@ async function readSpend(token: string, from: string, to: string): Promise<AdDat
   if (groups.some((group) => Number(group.status) === -1 && (group.count || group.advert_list?.length))) {
     throw new Error("有删除中的推广活动，广告支出暂无法完整核对");
   }
-  if (ids.size > 50) throw new Error("活动超过 WB 单次 50 个的读取上限，无法核对完整广告费");
   const spend: Record<number, CurrencyAmounts> = {};
-  if (ids.size) {
-    const params = new URLSearchParams({ beginDate: from, endDate: to });
-    for (const id of ids) params.append("advertIds", String(id));
+  const campaignIds = [...ids].sort((a, b) => a - b);
+  const seen = new Set<string>();
+  let lastRequestAt = 0;
+  for (let index = 0; index < campaignIds.length; index += MAX_CAMPAIGNS_PER_BATCH) {
+    const batch = campaignIds.slice(index, index + MAX_CAMPAIGNS_PER_BATCH);
+    const params = new URLSearchParams({ beginDate: from, endDate: to, advertIds: batch.join(",") });
+    const delay = AD_REQUEST_INTERVAL_MS - (Date.now() - lastRequestAt);
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    lastRequestAt = Date.now();
     const result = await readAds<{ rows?: AdRow[] }>(`/api/advert/v4/fullstats?${params}`, token);
     if (!Array.isArray(result.rows)) throw new Error("WB 未返回单品推广费用");
-    const seen = new Set<string>();
+    const batchIds = new Set(batch);
     for (const row of result.rows) {
       if (!Number.isFinite(row.sum)) throw new Error("WB 推广行缺少明确费用");
       if (!row.sum) continue;
       const currency = row.currency?.trim().toUpperCase();
-      if (!row.nmId || !Number.isSafeInteger(row.nmId) || !row.advertId || !ids.has(row.advertId)
+      if (!row.nmId || !Number.isSafeInteger(row.nmId) || !row.advertId || !batchIds.has(row.advertId)
         || !currency || !/^[A-Z]{3}$/.test(currency) || !row.date || row.date < from || row.date > to
         || row.conversionType !== "direct") {
         throw new Error("部分广告费用无法核对到具体商品、日期或币种");
@@ -96,14 +103,17 @@ export async function GET(request: Request) {
   const wbToday = new Date(Date.now() + 3 * 3_600_000).toISOString().slice(0, 10);
   const to = marketShiftDate(wbToday, -1);
   const from = marketShiftDate(to, -29);
-  const [orders, ads] = await Promise.allSettled([
-    loadPricingOrderSamples(store.token, store.id, from, to),
-    loadAds(store.token, store.id, from, to),
-  ]);
-  if (orders.status === "rejected") return json({ error: "近期 FBS 订单暂未完整读取，请在销售状况页同步后重试" }, 503);
-  return json({
-    from, to, ...orders.value,
-    advertising: ads.status === "fulfilled" ? ads.value : null,
-    advertisingError: ads.status === "rejected" ? String(ads.reason?.message || "广告费用暂不可用") : "",
-  } satisfies PricingAdviceData);
+  if (new URL(request.url).searchParams.get("source") === "advertising") {
+    try {
+      return json({ from, to, advertising: await loadAds(store.token, store.id, from, to) });
+    } catch (error) {
+      return json({ error: error instanceof Error ? error.message : "广告费用暂不可用" }, 503);
+    }
+  }
+  try {
+    const orders = await loadPricingOrderSamples(store.token, store.id, from, to);
+    return json({ from, to, ...orders, advertising: null, advertisingError: "" } satisfies PricingAdviceData);
+  } catch {
+    return json({ error: "近期 FBS 订单暂未完整读取，请在销售状况页同步后重试" }, 503);
+  }
 }

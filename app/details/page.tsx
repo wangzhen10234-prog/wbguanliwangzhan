@@ -412,6 +412,7 @@ export default function ProductDetailsPage() {
   const [priceError, setPriceError] = useState("");
   const [adviceData, setAdviceData] = useState<PricingAdviceData | null>(null);
   const [adviceLoading, setAdviceLoading] = useState(false);
+  const [adviceAdsLoading, setAdviceAdsLoading] = useState(false);
   const [adviceError, setAdviceError] = useState("");
   const [costs, setCosts] = useState<Record<string, CostRow>>({});
   const [costCurrencies, setCostCurrencies] = useState<Record<string, ProductCostCurrency>>({});
@@ -539,18 +540,41 @@ export default function ProductDetailsPage() {
 
   async function loadPricingAdvice() {
     setAdviceLoading(true);
+    setAdviceAdsLoading(true);
     setAdviceError("");
+    const adsController = new AbortController();
+    const ads = fetch("/api/wb/pricing-advice?source=advertising", {
+      cache: "no-store", signal: AbortSignal.any([adsController.signal, AbortSignal.timeout(300_000)]),
+    }).then(async (response) => {
+      const body = await response.json() as { from?: string; to?: string; advertising?: PricingAdviceData["advertising"]; error?: string };
+      if (!response.ok) throw new Error(body.error || "推广费用暂时无法读取");
+      return body;
+    }).catch((reason) => ({
+      from: undefined, to: undefined, advertising: null,
+      error: reason instanceof Error && reason.name !== "TimeoutError" ? reason.message : "推广费用读取超时",
+    }));
     try {
       const response = await fetch("/api/wb/pricing-advice", {
         cache: "no-store", signal: AbortSignal.timeout(65_000),
       });
       const body = await response.json() as PricingAdviceData | { error?: string };
-      if (!response.ok) throw new Error("error" in body && body.error ? body.error : "定价建议暂时无法读取");
-      setAdviceData(body as PricingAdviceData);
+      if (!response.ok || !("samples" in body)) throw new Error("error" in body && body.error ? body.error : "定价建议暂时无法读取");
+      setAdviceData(body);
+      setAdviceLoading(false);
+
+      const result = await ads;
+      const samePeriod = result.from === body.from && result.to === body.to;
+      setAdviceData({
+        ...body,
+        advertising: samePeriod ? result.advertising ?? null : null,
+        advertisingError: result.error ?? (samePeriod ? "" : "推广与订单的统计周期不同，请重新计算"),
+      });
     } catch (reason) {
+      adsController.abort();
       setAdviceError(reason instanceof Error ? reason.message : "定价建议暂时无法读取");
     } finally {
       setAdviceLoading(false);
+      setAdviceAdsLoading(false);
     }
   }
 
@@ -951,11 +975,12 @@ export default function ProductDetailsPage() {
               <b>账单定价建议</b>
               <p>按近 30 个完整自然日的 FBS 订单和实际账单，计算每签收单要预留的退损和广告费。</p>
               {adviceData && <p>统计周期 {adviceData.from} ～ {adviceData.to} · 订单读取 {pricingSyncTime(adviceData.ordersAt)} · 账单读取 {pricingSyncTime(adviceData.financeAt)}{adviceData.advertising && ` · 推广读取 ${pricingSyncTime(adviceData.advertising.syncedAt)}`}</p>}
-              {adviceData?.advertisingError && <p role="status">{adviceData.advertisingError}，建议售价沿用表内广告投流率。</p>}
+              {adviceAdsLoading && <p role="status">正在分批核对推广费用，售价暂按已填广告率计算。</p>}
+              {!adviceAdsLoading && adviceData?.advertisingError && <p role="status">{adviceData.advertisingError}，建议售价沿用表内广告投流率。</p>}
               {adviceError && <p role="alert">{adviceError}{adviceData && "，当前保留上次建议。"}</p>}
               <details><summary>查看计算口径</summary><p>退货率按有效异常单 ÷（正常签收＋有效异常），待签收和新阶段无效取消不计入。已核对账单的净损失加本表操作费后，求每笔平均损失，再按异常单数 ÷ 正常签收数分摊。广告费按 WB 单品推广支出 ÷ 正常签收数分摊，卢布按本行汇率换算。建议售价把这两项按每单金额计入，并预留佣金、活动折扣及目标毛利。样本未结清时，数字仍会随账单变化。</p></details>
             </div>
-            <button className="product-match-button" type="button" disabled={adviceLoading || loading} onClick={() => void loadPricingAdvice()}>{adviceLoading ? "正在读取账单和推广…" : adviceData ? "重新计算建议" : "计算建议退损率和售价"}</button>
+            <button className="product-match-button" type="button" disabled={adviceLoading || adviceAdsLoading || loading} onClick={() => void loadPricingAdvice()}>{adviceLoading ? "正在读取账单…" : adviceAdsLoading ? "正在核对广告费用…" : adviceData ? "重新计算建议" : "计算建议退损率和售价"}</button>
           </section>
 
           {viewMode === "table" ? <>
