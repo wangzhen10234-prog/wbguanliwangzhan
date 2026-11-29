@@ -6,14 +6,14 @@ import { STOREFRONT_COOKIE_KEY } from "../../_lib/storefronts";
 import { loadReturnsReport, type ItemReturnsPage, type GoodsReturnRow } from "../../_lib/returns-report";
 import { acquireSyncLock, releaseSyncLock, persistenceBackend, readSyncSnapshot, writeSyncSnapshot } from "../../_lib/server-persistence";
 import { withSyncDeadline } from "../../_lib/sync-deadline";
-import { DEFAULT_GROUP_SETTINGS, buildAllStoresReport, dayInZone, reportDays, type GroupSettings, type GroupStoreData } from "../../_lib/all-stores-report";
+import { DEFAULT_GROUP_SETTINGS, buildAllStoresReport, dayInZone, isGroupStoreFresh, reportDays, type GroupSettings, type GroupStoreData } from "../../_lib/all-stores-report";
 import { loadSupplyList, supplyOrderIds } from "../../_lib/supply-report";
 
 const SETTINGS_KEY = "all-stores-settings:v1";
 const STATEMENT_INDEX_PREFIX = "all-stores-statement-summary:v1:";
 const HEADERS = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff" };
 function json(value: unknown, status = 200) { return new Response(JSON.stringify(value), { status, headers: HEADERS }); }
-const pending = new Map<string, Promise<GroupStoreData>>();
+const pending = new Map<string, { force: boolean; result: Promise<GroupStoreData> }>();
 async function recentStatements() {
   if (!env.AUTH_KV) return [];
   let cursor: string | undefined;
@@ -54,7 +54,7 @@ async function readStore(request: Request, storeId: string, force: boolean, from
   const record = await readSyncSnapshot(cacheKey);
   const previous = record ? JSON.parse(record.payload) as GroupStoreData : null;
   const age = record ? Date.now() - Date.parse(record.updatedAt) : Infinity;
-  if (previous && previous.supplyWindow.from <= from && previous.supplyWindow.to >= to && age < (force ? 45_000 : 300_000) && previous.ordersState === "fresh" && previous.returnsState === "fresh" && previous.suppliesState === "fresh" && previous.catalogState === "fresh") return { ...previous, storeName: metadata.name };
+  if (!force && previous && previous.supplyWindow.from <= from && previous.supplyWindow.to >= to && age < 300_000 && isGroupStoreFresh(previous)) return { ...previous, storeName: metadata.name };
   const scopedRequest = storeRequest(request, storeId);
   const store = await resolveWbStore(scopedRequest, env);
   const result: GroupStoreData = { storeId, storeName: metadata.name, orders: previous?.orders || [], returns: previous?.returns || [], products: previous?.products || [], ordersAt: previous?.ordersAt || null, returnsAt: previous?.returnsAt || null, coverageStart: previous?.coverageStart || null, ordersState: previous ? "cached" : "error", returnsState: previous ? "cached" : "error", catalogState: "error", warnings: [], supplies: previous?.supplies || [], suppliesState: previous ? "cached" : "error", suppliesAt: previous?.suppliesAt || null, supplyWindow: previous?.supplyWindow || { from, to } };
@@ -88,7 +88,7 @@ async function readStore(request: Request, storeId: string, force: boolean, from
             if (day < from || day > to) continue;
             const key = `all-stores-supply:v1:${storeId}:${supply.id}`;
             const cached = await readSyncSnapshot(key);
-            if (cached && Date.now() - Date.parse(cached.updatedAt) < (force ? 45_000 : 300_000)) supply.orderIds = supplyOrderIds(JSON.parse(cached.payload));
+            if (cached && (!force || supply.done) && Date.now() - Date.parse(cached.updatedAt) < (force ? 45_000 : 300_000)) supply.orderIds = supplyOrderIds(JSON.parse(cached.payload));
             else {
               supply.orderIds = supplyOrderIds(await supplyRequest(`/api/marketplace/v3/supplies/${encodeURIComponent(supply.id)}/order-ids`));
               // Store each success separately. Long custom periods can resume
@@ -165,9 +165,16 @@ export async function GET(request: Request) {
       const to = url.searchParams.get("to") || from;
       reportDays(from, to);
       const key = `${id}:${from}:${to}`;
-      const operation = pending.get(key) || readStore(request, id, url.searchParams.get("refresh") === "manual", from, to);
+      const force = url.searchParams.get("refresh") === "manual";
+      const existing = pending.get(key);
+      if (existing && (!force || existing.force)) return json(await existing.result);
+      // A click must not be satisfied by a concurrent background read's cached response.
+      const result = existing
+        ? existing.result.catch(() => null).then(() => readStore(request, id, force, from, to))
+        : readStore(request, id, force, from, to);
+      const operation = { force, result };
       pending.set(key, operation);
-      try { return json(await operation); } finally { if (pending.get(key) === operation) pending.delete(key); }
+      try { return json(await result); } finally { if (pending.get(key) === operation) pending.delete(key); }
     }
     const [stores, config, statements] = await Promise.all([allEnabledWbStores(env), settings(), recentStatements()]);
     return json({ stores: stores.map(({ id, name }) => ({ id, name })), settings: config, statements });

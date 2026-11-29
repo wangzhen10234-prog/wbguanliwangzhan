@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AppSidebar } from "../_components/app-sidebar";
-import { DEFAULT_GROUP_SETTINGS, buildAllStoresReport, csvCell, dayInZone, mondayOf, nextGroupSyncAt, reportDays, shiftDay, type AllStoresReport, type GroupSettings, type GroupStoreData, type ReportEvent } from "../_lib/all-stores-report";
+import { DEFAULT_GROUP_SETTINGS, buildAllStoresReport, csvCell, dayInZone, isGroupStoreFresh, mondayOf, nextGroupSyncAt, reportDays, shiftDay, type AllStoresReport, type GroupSettings, type GroupStoreData, type ReportEvent } from "../_lib/all-stores-report";
 
 type Store = { id: string; name: string };
 type SavedStatement = { storeId?: string; storeName?: string; id: string; savedAt: string; report: AllStoresReport; settings: GroupSettings; sourceTimes: Record<string, string> };
@@ -27,6 +27,16 @@ function download(name: string, text: string, type: string) {
 function blankStore(store: Store, from: string, to: string, warning: string): GroupStoreData {
   return { storeId: store.id, storeName: store.name, orders: [], returns: [], products: [], supplies: [], ordersState: "error", returnsState: "error", catalogState: "error", suppliesState: "error", ordersAt: null, returnsAt: null, suppliesAt: null, coverageStart: null, supplyWindow: { from, to }, warnings: [warning] };
 }
+async function readStoreSource(store: Store, from: string, to: string, force: boolean, signal: AbortSignal) {
+  const params = new URLSearchParams({ storeId: store.id, from, to });
+  if (force) params.set("refresh", "manual");
+  const source = await api<GroupStoreData>(`/api/all-stores?${params}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(65_000)]) });
+  if (source.storeId !== store.id) throw new Error("接口返回的店铺与所选店铺不一致，请重试");
+  return source;
+}
+function storeProgress(source: GroupStoreData) {
+  return isGroupStoreFresh(source) ? "同步完成" : "部分资料待更新";
+}
 
 export default function AllStoresPage() {
   const [clock, setClock] = useState(() => Date.now());
@@ -43,6 +53,7 @@ export default function AllStoresPage() {
   const [dirty, setDirty] = useState(false);
   const [loading, setLoading] = useState(true);
   const [progress, setProgress] = useState<Record<string, string>>({});
+  const [refreshingStores, setRefreshingStores] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [tab, setTab] = useState<Tab>("daily");
@@ -55,7 +66,16 @@ export default function AllStoresPage() {
   const [showPending, setShowPending] = useState(false);
   const forceRef = useRef(false);
   const dirtyRef = useRef(false);
+  const storeRefreshes = useRef(new Map<string, AbortController>());
   const dialogRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const requests = storeRefreshes.current;
+    return () => {
+      for (const controller of requests.values()) controller.abort();
+      requests.clear();
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -85,15 +105,13 @@ export default function AllStoresPage() {
             setProgress((previous) => ({ ...previous, [store.id]: "正在核对供货单、订单与退货…" }));
             let source: GroupStoreData;
             try {
-              const params = new URLSearchParams({ storeId: store.id, from, to });
-              if (force) params.set("refresh", "manual");
-              source = await api<GroupStoreData>(`/api/all-stores?${params}`, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(65_000)]) });
+              source = await readStoreSource(store, from, to, force, controller.signal);
             } catch (reason) {
               source = blankStore(store, from, to, reason instanceof Error ? reason.message : "未能读取");
             }
             if (!active) return;
             setSources((previous) => [...previous.filter((row) => row.storeId !== store.id), source]);
-            setProgress((previous) => ({ ...previous, [store.id]: source.ordersState === "fresh" && source.returnsState === "fresh" && source.suppliesState === "fresh" && source.catalogState === "fresh" ? "同步完成" : "部分资料待更新" }));
+            setProgress((previous) => ({ ...previous, [store.id]: storeProgress(source) }));
           }
         }));
       } catch (reason) { if (active) setError(reason instanceof Error ? reason.message : "读取失败"); }
@@ -125,7 +143,7 @@ export default function AllStoresPage() {
   useEffect(() => {
     if (saved) return;
     const timer = window.setInterval(() => {
-      if (!document.hidden && !loading && !saving && !dirtyRef.current) { setLoading(true); setError(""); setReload((n) => n + 1); }
+      if (!document.hidden && !loading && !saving && !dirtyRef.current && !storeRefreshes.current.size) { setLoading(true); setError(""); setReload((n) => n + 1); }
     }, 300_000);
     return () => window.clearInterval(timer);
   }, [saved, loading, saving]);
@@ -144,17 +162,55 @@ export default function AllStoresPage() {
   const totalOrders = report.totals.reduce((sum, row) => sum + row.orders, 0);
   const totalReturns = report.totals.reduce((sum, row) => sum + row.returns, 0);
   const missingSources = !saved && (scopedSources.length !== scopedStores.length || scopedStores.length === 0);
-  const complete = !loading && !error && !missingSources && report.complete;
+  const scopedLoading = loading || (selectedStoreId ? refreshingStores.includes(selectedStoreId) : refreshingStores.length > 0);
+  const complete = !scopedLoading && !error && !missingSources && report.complete;
   const mapped = report.sources.every((source) => source.automatic || !report.events.some((event) => !event.excluded && event.sourceKey === source.key));
   const partial = !saved && !complete;
   const oldestAt = scopedSources.flatMap((source) => [source.ordersAt, source.returnsAt, source.suppliesAt]).filter((at): at is string => Boolean(at)).sort()[0];
-  function refresh() { if (saved) { window.location.href = "/all-stores"; return; } forceRef.current = true; setLoading(true); setError(""); setNotice(""); setReload((n) => n + 1); }
+  function refresh() { if (saved) { window.location.href = "/all-stores"; return; } if (storeRefreshes.current.size) return; forceRef.current = true; setLoading(true); setError(""); setNotice(""); setReload((n) => n + 1); }
+  async function refreshStore(store: Store) {
+    const requests = storeRefreshes.current;
+    if (loading || saving || requests.has(store.id)) return;
+    const controller = new AbortController();
+    requests.set(store.id, controller);
+    setRefreshingStores([...requests.keys()]);
+    try {
+      const source = await readStoreSource(store, from, to, true, controller.signal);
+      if (controller.signal.aborted) return;
+      setSources((previous) => [...previous.filter((row) => row.storeId !== store.id), source]);
+      setProgress((previous) => ({ ...previous, [store.id]: storeProgress(source) }));
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      const message = reason instanceof Error && reason.name === "Error" ? reason.message : "单店刷新未完成，请稍后重试";
+      setSources((previous) => {
+        const source = previous.find((row) => row.storeId === store.id);
+        const failed: GroupStoreData = source ? {
+          ...source,
+          ordersState: source.ordersAt ? "cached" : "error",
+          returnsState: source.returnsAt ? "cached" : "error",
+          suppliesState: source.suppliesAt ? "cached" : "error",
+          warnings: [...new Set([...source.warnings, message])],
+        } : blankStore(store, from, to, message);
+        return [...previous.filter((row) => row.storeId !== store.id), failed];
+      });
+      setProgress((previous) => ({ ...previous, [store.id]: "刷新失败，可重试" }));
+    } finally {
+      if (requests.get(store.id) === controller) {
+        requests.delete(store.id);
+        setRefreshingStores([...requests.keys()]);
+        setClock(Date.now());
+      }
+    }
+  }
   function range(nextFrom: string, nextTo: string) {
     try {
       reportDays(nextFrom, nextTo);
       if (nextTo > today) throw new Error("结束日期不能晚于今天");
       setDraftFrom(nextFrom); setDraftTo(nextTo); setError(""); setNotice(""); setDetail(null); setShowPending(false);
       if (from === nextFrom && to === nextTo) return;
+      for (const controller of storeRefreshes.current.values()) controller.abort();
+      storeRefreshes.current.clear();
+      setRefreshingStores([]);
       setLoading(true); setFrom(nextFrom); setTo(nextTo);
     } catch (reason) { setError(reason instanceof Error ? reason.message : "日期无效"); }
   }
@@ -208,9 +264,9 @@ export default function AllStoresPage() {
   }
 
   return <main className="app-shell">
-    <AppSidebar active="all-stores" syncHoursLabel="14:10 · 16:10 · 22:10" nextSyncAt={nextGroupSyncAt(clock)} syncedAt={oldestAt || saved?.savedAt} loading={loading} error={error} warning={partial && !loading ? `${scopeLabel}汇总尚未完整` : ""} onRefresh={refresh} />
+    <AppSidebar active="all-stores" syncHoursLabel="14:10 · 16:10 · 22:10" nextSyncAt={nextGroupSyncAt(clock)} syncedAt={oldestAt || saved?.savedAt} loading={loading || refreshingStores.length > 0} error={error} warning={partial && !scopedLoading ? `${scopeLabel}汇总尚未完整` : ""} onRefresh={refresh} />
     <section className="workspace group-workspace">
-      <header className="topbar group-header"><div><p className="eyebrow">ALL STORES · DAILY SKU LEDGER</p><h1>所有店铺综合经营总览</h1><p>按实际供货批次核对每日 SKU 单量，退货按取回时间独立汇总。</p></div><div className="group-actions"><button type="button" disabled={loading || !report.events.length} onClick={exportCsv}>导出数量表</button>{!saved && <button type="button" className="primary" disabled={!complete || !mapped || dirty || saving} title={`${scopeLabel}读取完整、SKU 对应已保存后可保存`} onClick={() => void saveStatement()}>{saving ? "正在保存…" : selectedStoreId ? "保存本店数量快照" : "保存本期数量快照"}</button>}</div></header>
+      <header className="topbar group-header"><div><p className="eyebrow">ALL STORES · DAILY SKU LEDGER</p><h1>所有店铺综合经营总览</h1><p>按实际供货批次核对每日 SKU 单量，退货按取回时间独立汇总。</p></div><div className="group-actions"><button type="button" disabled={scopedLoading || !report.events.length} onClick={exportCsv}>导出数量表</button>{!saved && <button type="button" className="primary" disabled={!complete || !mapped || dirty || saving} title={`${scopeLabel}读取完整、SKU 对应已保存后可保存`} onClick={() => void saveStatement()}>{saving ? "正在保存…" : selectedStoreId ? "保存本店数量快照" : "保存本期数量快照"}</button>}</div></header>
 
       {saved ? <section className="group-banner"><b>已保存的数量快照 · {scopeLabel} · {formatTime(saved.savedAt)}</b><p>这是保存时的固定数量，不随之后的订单变动改写。<a href="/all-stores">返回实时总览</a></p><small>快照编号 {saved.id}</small></section> : <>
         <section className="group-panel group-controls"><div className="group-presets"><b>结算周期</b><button type="button" onClick={() => range(today, today)}>今天</button><button type="button" onClick={() => range(mondayOf(today), today)}>本周</button><button type="button" onClick={() => range(shiftDay(mondayOf(today), -7), shiftDay(mondayOf(today), -1))}>上周（周一～周日）</button><button type="button" onClick={() => range(shiftDay(today, -29), today)}>近30天</button></div><div className="group-dates"><label>开始日期<input type="date" value={draftFrom} max={draftTo} onChange={(event) => setDraftFrom(event.target.value)} /></label><span>至</span><label>结束日期<input type="date" value={draftTo} min={draftFrom} max={today} onChange={(event) => setDraftTo(event.target.value)} /></label><button type="button" className="primary" onClick={() => range(draftFrom, draftTo)}>查询</button></div></section>
@@ -219,9 +275,23 @@ export default function AllStoresPage() {
 
       {error && <div className="group-alert" role="alert">{error}</div>}
       {notice && <div className="group-banner" role="status">{notice}{savedLink && <p><a href={savedLink} target="_blank" rel="noreferrer">打开已保存的数量快照 ↗</a>（可收藏此链接）</p>}</div>}
-      {!saved && <section className="group-stores">{stores.map((store) => { const source = sources.find((row) => row.storeId === store.id); return <div className={`group-store ${selectedStoreId === store.id ? "is-focused" : ""} ${source && source.ordersState === "fresh" && source.suppliesState === "fresh" && source.returnsState === "fresh" ? "ok" : "pending"}`} key={store.id}><b>{store.name}</b><span>{progress[store.id] || "等待同步"}</span>{source && <small>供货单 {formatTime(source.suppliesAt)}<br />订单 {formatTime(source.ordersAt)}<br />退货 {formatTime(source.returnsAt)}</small>}<button type="button" className="group-store-filter" disabled={saving} aria-pressed={selectedStoreId === store.id} aria-label={selectedStoreId === store.id ? "查看全部店铺" : `只看本店：${store.name}`} onClick={() => selectStore(selectedStoreId === store.id ? "" : store.id)}>{selectedStoreId === store.id ? "查看全部店铺" : "只看本店"}</button></div>; })}</section>}
+      {!saved && <section className="group-stores">{stores.map((store) => {
+        const source = sources.find((row) => row.storeId === store.id);
+        const focused = selectedStoreId === store.id;
+        const refreshing = refreshingStores.includes(store.id);
+        return <div className={`group-store ${focused ? "is-focused" : ""} ${!refreshing && source && isGroupStoreFresh(source) ? "ok" : "pending"}`} key={store.id}>
+          <b>{store.name}</b><span role="status">{refreshing ? "正在刷新本店…" : progress[store.id] || "等待同步"}</span>
+          <div className="group-store-content">
+            {source && <small>供货单 {formatTime(source.suppliesAt)}<br />订单 {formatTime(source.ordersAt)}<br />退货 {formatTime(source.returnsAt)}</small>}
+            <div className="group-store-actions">
+              <button type="button" className="group-store-refresh" disabled={loading || saving || refreshing} aria-label={`刷新本店：${store.name}`} onClick={() => void refreshStore(store)}>{refreshing ? "刷新中…" : "刷新本店"}</button>
+              <button type="button" className="group-store-filter" disabled={saving} aria-pressed={focused} aria-label={focused ? "查看全部店铺" : `只看本店：${store.name}`} onClick={() => selectStore(focused ? "" : store.id)}>{focused ? "查看全部店铺" : "只看本店"}</button>
+            </div>
+          </div>
+        </div>;
+      })}</section>}
       {!saved && selectedStoreId && <section className="group-scope" role="status"><span>当前仅查看：<b>{storeName || "所选店铺"}</b> · 下方统计、明细及导出均限本店</span><button type="button" onClick={() => selectStore("")} disabled={saving}>查看全部店铺</button></section>}
-      {(partial || report.problems.length > 0) && <section className="group-alert"><strong>{loading ? "正在汇总，当前数字仍在变化" : "当前汇总未完整，请先处理以下提示"}</strong><p>未读取到的资料不会当成 0。资料完整前无法保存完整数量快照。</p>{report.problems.length > 0 && <details><summary>查看 {report.problems.length} 项核对提示</summary><ul>{report.problems.map((problem) => <li key={problem}>{problem}</li>)}</ul></details>}</section>}
+      {(partial || report.problems.length > 0) && <section className="group-alert"><strong>{scopedLoading ? "正在汇总，当前数字仍在变化" : "当前汇总未完整，请先处理以下提示"}</strong><p>未读取到的资料不会当成 0。资料完整前无法保存完整数量快照。</p>{report.problems.length > 0 && <details><summary>查看 {report.problems.length} 项核对提示</summary><ul>{report.problems.map((problem) => <li key={problem}>{problem}</li>)}</ul></details>}</section>}
 
       {!loading && !mapped && <section className="group-alert"><b>部分商品尚未合并到跨店 SKU</b><p>数量目前按店铺分别列出。请到“SKU 对应设置”填写同款统一编码，保存后即可合并，避免把不同规格算成同一款。</p><button type="button" className="group-text" onClick={() => setTab("mapping")}>打开 SKU 对应设置 →</button></section>}
       <section className="group-metrics"><button type="button" onClick={() => { setTab("daily"); setQuery(""); }}><span>本期已处理订单</span><b>{totalOrders}</b><small>{partial ? "暂计 · 数据未完整" : `${from} 至 ${to}`} · 按供货单</small></button><button type="button" onClick={() => { setTab("daily"); setQuery(""); }}><span>涉及 SKU</span><b>{report.totals.filter((row) => row.orders > 0).length}</b><small>{selectedStoreId || saved?.storeId ? "本店商品按 SKU 对应汇总" : "跨店同款按 SKU 对应合并"}</small></button><button type="button" onClick={() => { setTab("returns"); setQuery(""); }}><span>本期实际取回退货</span><b>{totalReturns}</b><small>与发货单量分开列示，不自动相减</small></button><button type="button" onClick={() => setShowPending(true)}><span>当前有效新订单待处理</span><b>{report.pendingOrders.length}</b><small>全部当前待处理，不限所选周期 · 尚未计入批次</small></button></section>

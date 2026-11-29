@@ -14,6 +14,9 @@ export type GroupStoreData = {
   supplies: GroupSupply[]; suppliesState: SourceState; suppliesAt: string | null;
   supplyWindow: { from: string; to: string };
 };
+export function isGroupStoreFresh(source: GroupStoreData) {
+  return source.ordersState === "fresh" && source.returnsState === "fresh" && source.suppliesState === "fresh" && source.catalogState === "fresh";
+}
 export type GroupSettings = {
   version: string; zone: ReportZone; basis: CountBasis;
   mappings: Record<string, string>;
