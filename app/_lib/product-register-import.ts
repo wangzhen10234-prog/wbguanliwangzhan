@@ -1,10 +1,13 @@
 import type { productCosts } from "../../db/schema";
-import { normalizeProductSku, productCostSourceKey } from "./product-cost-aliases.ts";
+import { normalizeProductSku } from "./product-cost-aliases.ts";
 import { matchesProductDeletion, type ProductDeletionMarker } from "./product-deletions.ts";
 
 type CostRow = typeof productCosts.$inferSelect;
 type ImportValue = typeof productCosts.$inferInsert;
 export type ImportProduct = { sellerSku: string; nmId: number };
+export type ImportPair = ImportProduct & { sourceSellerSku: string };
+export type ImportSource = Pick<CostRow, "sellerSku" | "internalSku" | "specification">;
+export type ImportOptions = { activeStoreId: string; targetName: string; sources: ImportSource[] };
 export type ImportChange = { label: string; previous: string | number | null; next: string | number };
 export type ImportPreview = {
   activeStoreId: string;
@@ -23,20 +26,11 @@ const PRICING_FIELDS = {
   activityDiscountRate: "活动折扣率", returnLossRate: "退损率", targetMarginRate: "目标毛利率",
 } as const;
 const NUMERIC_FIELDS = { ...SIZE_FIELDS, ...COST_FIELDS, ...PRICING_FIELDS };
-const ALIASES: Record<string, string> = {
-  xb: "xzhiwujiab", xw: "xzhiwujiaw",
-  yijiab: "yib", yijiabl: "yic", yijiah: "yig",
-  "810b": "810h", "603w": "603", "806": "8006", sbd5: "cwljd",
-};
-
-function sellerKey(value: string) {
-  return normalizeProductSku(value).replace(/^(cl|wz)/, "");
-}
-
 export function planProductRegisterImport(
   primary: CostRow[],
   target: CostRow[],
-  products: ImportProduct[],
+  pairs: ImportPair[],
+  listedProducts: ImportProduct[],
   targetDeletions: ProductDeletionMarker[],
   includePricing: boolean,
 ) {
@@ -44,9 +38,20 @@ export function planProductRegisterImport(
   const updates: ImportPreview["updates"] = [];
   const needsReview: ImportPreview["needsReview"] = [];
   const targetVersions: Array<string | null> = [];
-  const listedCodes = new Set(products.map((product) => normalizeProductSku(product.sellerSku)));
+  const listedCodes = new Map<string, number>();
+  for (const product of listedProducts) {
+    const key = normalizeProductSku(product.sellerSku);
+    listedCodes.set(key, (listedCodes.get(key) ?? 0) + 1);
+  }
+  const listedById = new Map(listedProducts.map((product) => [product.nmId, product.sellerSku]));
+  const sourcesBySku = new Map(primary.map((row) => [row.sellerSku, row]));
   let unchanged = 0;
-  for (const product of products) {
+  for (const pair of pairs) {
+    const { sourceSellerSku, ...product } = pair;
+    if (listedById.get(product.nmId) !== product.sellerSku) {
+      needsReview.push({ ...product, reason: "本店 WB 商品编号已变更，请重新选择" });
+      continue;
+    }
     const skuKey = normalizeProductSku(product.sellerSku);
     const bySku = target.filter((row) => normalizeProductSku(row.sellerSku) === skuKey);
     const byId = target.filter((row) => row.nmId === product.nmId);
@@ -55,32 +60,15 @@ export function planProductRegisterImport(
       needsReview.push({ ...product, reason: "本店商品已在产品详情中隐藏" });
       continue;
     }
-    if (bySku.length > 1 || byId.length > 1 || (existing?.nmId && existing.nmId !== product.nmId) ||
+    if (listedCodes.get(skuKey) !== 1 || bySku.length > 1 || byId.length > 1 || (existing?.nmId && existing.nmId !== product.nmId) ||
         (bySku[0] && byId[0] && bySku[0] !== byId[0]) ||
         (!bySku.length && existing && listedCodes.has(normalizeProductSku(existing.sellerSku)))) {
       needsReview.push({ ...product, reason: "本店编号与 WB 商品 ID 对应冲突" });
       continue;
     }
-    const key = sellerKey(product.sellerSku);
-    const alias = ALIASES[key] ?? key;
-    const sameCode = primary.filter((row) => normalizeProductSku(row.sellerSku) === skuKey);
-    const sameModel = primary.filter((row) => key && sellerKey(row.sellerSku) === key);
-    const sameAlias = primary.filter((row) => alias && sellerKey(row.sellerSku) === alias);
-    const parentKey = productCostSourceKey(`wz${alias}`);
-    const parent = parentKey !== `wz${alias}` ? primary.filter((row) => normalizeProductSku(row.sellerSku) === parentKey || sellerKey(row.sellerSku) === parentKey.replace(/^wz/, "")) : [];
-    const internalKey = normalizeProductSku(existing?.internalSku || "");
-    const byInternal = primary.filter((row) => internalKey && normalizeProductSku(row.internalSku) === internalKey);
-    const candidates = [sameCode, sameModel, sameAlias, parent, byInternal].find((rows) => rows.length) ?? [];
-    const primaryRow = candidates[0];
-    if (!primaryRow || candidates.length > 1) {
-      needsReview.push({ ...product, reason: primaryRow ? "1 号店有多个候选商品" : "1 号店暂无对应商品" });
-      continue;
-    }
-    // An internal SKU alone may be shared by packs or colors. A known seller code
-    // can update old specs, but a manual fallback must not cross a known variant.
-    if (candidates === byInternal && existing?.specification && primaryRow.specification &&
-        normalizeProductSku(existing.specification) !== normalizeProductSku(primaryRow.specification)) {
-      needsReview.push({ ...product, reason: "内部 SKU 相同，规格不同" });
+    const primaryRow = sourcesBySku.get(sourceSellerSku);
+    if (!primaryRow) {
+      needsReview.push({ ...product, reason: "所选 1 号店商品已不存在，请重新选择" });
       continue;
     }
 

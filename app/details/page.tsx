@@ -990,7 +990,7 @@ export default function ProductDetailsPage() {
               {activeStoreId && activeStoreId !== DEFAULT_STOREFRONT_ID && <ProductRegisterImport
                 key={activeStoreId}
                 storeId={activeStoreId}
-                products={(data?.products ?? []).map((product) => ({ sellerSku: product.sku, nmId: product.nmId }))}
+                products={(data?.products ?? []).map((product) => ({ sellerSku: product.sku, nmId: product.nmId, name: product.name }))}
                 blocked={loading || saving ? "正在读取或保存产品表" : dirty.size ? "请先保存当前修改" : !data?.products.length ? "请先匹配 WB 产品" : ""}
                 onImported={(result) => { setError(""); setMessage(result); setLoading(true); setReloadKey((key) => key + 1); }}
               />}

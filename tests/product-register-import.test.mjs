@@ -17,12 +17,14 @@ function row(sellerSku, overrides = {}) {
     ...overrides,
   };
 }
-const listed = (sellerSku, nmId = 200) => ({ sellerSku, nmId });
+const pair = (sourceSellerSku, sellerSku, nmId = 200) => ({ sourceSellerSku, sellerSku, nmId });
+const plan = (primary, targets, pairs, markers = [], includePricing = false, catalog = pairs) =>
+  planProductRegisterImport(primary, targets, pairs, catalog, markers, includePricing);
 
 test("updates existing products while keeping target identity and local pricing, notes and images", () => {
   const master = row("wz8006", { internalSku: "8006", productCostCny: 49, heightCm: 10 });
   const local = row("CL8006", { storeId: "cl", nmId: 200, imageUrl: "https://local.test/img", notes: "CL", adRate: 11, returnLossRate: 8, sortOrder: 120 });
-  const result = planProductRegisterImport([master], [local], [listed("CL8006")], [], false);
+  const result = plan([master], [local], [pair("wz8006", "CL8006")]);
   assert.equal(result.values.length, 1);
   const [write] = result.values;
   for (const field of ["sellerSku", "nmId", "imageUrl", "notes", "adRate", "returnLossRate", "sortOrder"]) {
@@ -31,9 +33,9 @@ test("updates existing products while keeping target identity and local pricing,
   assert.equal(write.internalSku, "8006");
   assert.equal(write.productCostCny, 49);
   assert.equal(write.lastMileFeeCny, 10);
-  assert.equal(planProductRegisterImport([master], [write], [listed("CL8006")], [], false).unchanged, 1);
+  assert.equal(plan([master], [write], [pair("wz8006", "CL8006")]).unchanged, 1);
 
-  const [withPricing] = planProductRegisterImport([master], [local], [listed("CL8006")], [], true).values;
+  const [withPricing] = plan([master], [local], [pair("wz8006", "CL8006")], [], true).values;
   assert.equal(withPricing.adRate, 5);
   assert.equal(withPricing.returnLossRate, 5);
 });
@@ -41,8 +43,8 @@ test("updates existing products while keeping target identity and local pricing,
 test("fills matched listings, switches cost currency together and leaves missing source data intact", () => {
   const primary = [row("wz8006", { category: "", specification: "" }), row("wz810B", { nmId: 101, internalSku: "810B", productCostRub: 440, exchangeRate: 11, productCostCny: 40 })];
   const current = [row("CL8006", { nmId: 200, productCostRub: 300, productCostCny: 26, category: "本店分类", specification: "本店规格" })];
-  const target = [listed("CL8006"), listed("CL810H", 201), listed("CL-未知", 202)];
-  const result = planProductRegisterImport(primary, current, target, [], false);
+  const pairs = [pair("wz8006", "CL8006"), pair("wz810B", "CL810H", 201), pair("wz-不存在", "CL-未知", 202)];
+  const result = plan(primary, current, pairs);
   assert.deepEqual(result.values.map(({ sellerSku, nmId }) => [sellerSku, nmId]), [["CL8006", 200], ["CL810H", 201]]);
   assert.equal(result.values[0].productCostRub, 0);
   assert.equal(result.values[0].productCostCny, 30);
@@ -53,7 +55,7 @@ test("fills matched listings, switches cost currency together and leaves missing
   assert.equal(result.needsReview[0].sellerSku, "CL-未知");
 });
 
-test("retains a target's manually matched code and skips deleted, conflicting or uncertain variants", () => {
+test("retains a target's manually matched code and skips deleted or conflicting targets", () => {
   const primary = [
     row("wz310B", { internalSku: "310B" }),
     row("wzS2B", { internalSku: "S2", nmId: 101 }),
@@ -66,11 +68,11 @@ test("retains a target's manually matched code and skips deleted, conflicting or
     row("CL810B", { nmId: 202 }),
     row("wz310B", { nmId: 203 }),
   ];
-  const result = planProductRegisterImport(primary, targets,
-    [listed("another-310", 200), listed("my-S2", 201), listed("CL810B", 202), listed("wz310B", 204)],
-    [{ identityKey: "nm:202", nmId: 202, sellerSkuKey: "cl810b" }], false);
+  const result = plan(primary, targets,
+    [pair("wz310B", "another-310", 200), pair("wzS2W", "my-S2", 201), pair("wz810B", "CL810B", 202), pair("wz310B", "wz310B", 204)],
+    [{ identityKey: "nm:202", nmId: 202, sellerSkuKey: "cl810b" }]);
   assert.deepEqual(result.values.map((entry) => entry.sellerSku), ["my-310B"]);
-  assert.deepEqual(result.needsReview.map((entry) => entry.nmId), [201, 202, 204]);
+  assert.deepEqual(result.needsReview.map((entry) => entry.nmId), [202, 204]);
 });
 
 const route = ts.transpileModule(readFileSync(new URL("../app/api/product-costs/route.ts", import.meta.url), "utf8"), {
@@ -78,19 +80,25 @@ const route = ts.transpileModule(readFileSync(new URL("../app/api/product-costs/
 }).outputText;
 const toDb = (item) => Object.fromEntries(Object.entries(item).map(([key, value]) => [key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), value]));
 
-test("the route previews without writing and revalidates the target and the exact changes before confirming", async () => {
-  const master = toDb(row("wz8006", { internalSku: "8006", productCostCny: 49 }));
+test("the route updates exactly the manually paired SKU across preview and confirmation", async () => {
+  const master = toDb(row("wz535B", { internalSku: "535B", productCostCny: 49 }));
+  const other = toDb(row("wz8006", { nmId: 101, internalSku: "8006", productCostCny: 80 }));
   const costs = {
-    primary: [master],
-    cl: [toDb(row("CL8006", { storeId: "cl", nmId: 200, productCostCny: 30 }))],
-    third: [toDb(row("CL8006", { storeId: "third", nmId: 200, productCostCny: 55 }))],
+    primary: [master, other],
+    cl: [toDb(row("CL535B", { storeId: "cl", nmId: 200, productCostCny: 30 })), toDb(row("CL8006", { storeId: "cl", nmId: 201, productCostCny: 43 }))],
+    third: [toDb(row("CL535B", { storeId: "third", nmId: 200, productCostCny: 55 }))],
   };
   const writes = [];
   const modules = {
     "cloudflare:workers": { env: {} },
     "../../../db/schema": { productCosts: {} },
     "../../_lib/storefronts": { DEFAULT_STOREFRONT_ID: "primary" },
-    "../../_lib/server-storefront": { requestedStorefront: (request) => ({ id: request.headers.get("cookie"), name: "目标店" }) },
+    "../../_lib/server-storefront": {
+      requestedStorefront: (request) => ({ id: request.headers.get("cookie"), name: "目标店" }),
+      resolveWbStore: (request) => ({ id: request.headers.get("cookie"), token: "test-token" }),
+    },
+    "../../_lib/sync-deadline": { withSyncDeadline: (operation) => operation },
+    "../wb/dashboard/route": { loadCards: async (_token, id) => costs[id].map((entry) => ({ nmID: entry.nm_id, vendorCode: entry.seller_sku })) },
     "../../_lib/product-cost-aliases": aliases,
     "../../_lib/product-deletions": deletions,
     "../../_lib/product-register-import": { planProductRegisterImport },
@@ -109,16 +117,25 @@ test("the route previews without writing and revalidates the target and the exac
   };
   const context = { exports: {}, require: (name) => modules[name] || {}, Response, crypto, TextEncoder };
   runInNewContext(route, context);
-  const payload = { action: "importMatchedProducts", expectedStoreId: "cl", products: [listed("CL8006")], sourceStoreId: "third" };
+  const payload = { action: "importMatchedProducts", expectedStoreId: "cl", pairs: [pair("wz535B", "CL535B")], sourceStoreId: "third" };
   async function request(overrides, cookie = "cl") {
     const response = await context.exports.POST(new Request("https://example.test/api/product-costs", {
       method: "POST", headers: { cookie }, body: JSON.stringify({ ...payload, ...overrides }),
     }));
     return { status: response.status, body: await response.json() };
   }
+  const options = await request({ action: "listImportSources", pairs: undefined });
+  assert.deepEqual(options.body.sources.map((item) => item.sellerSku), ["wz535B", "wz8006"]);
+  assert.equal((await request({ pairs: [] })).status, 400);
+  assert.equal((await request({ pairs: [pair("wz535B", "CL535B"), pair("wz8006", "CL535B")] })).status, 400);
+  const wrongTarget = await request({ pairs: [pair("wz535B", "CL8006", 200)] });
+  assert.equal(wrongTarget.status, 200);
+  assert.equal(wrongTarget.body.updates.length, 0);
+  assert.match(wrongTarget.body.needsReview[0].reason, /商品编号已变更/);
   const preview = await request();
   assert.equal(preview.status, 200);
-  assert.equal(preview.body.updates[0].sourceSellerSku, "wz8006");
+  assert.deepEqual(preview.body.updates.map((item) => [item.sourceSellerSku, item.sellerSku]), [["wz535B", "CL535B"]]);
+  assert.equal((await request({ revision: preview.body.revision, pairs: [pair("wz8006", "CL535B")] })).status, 409);
   assert.equal(writes.length, 0);
   assert.equal((await request({ revision: preview.body.revision }, "third")).status, 409);
   assert.equal((await request({ expectedStoreId: "primary" }, "primary")).status, 400);
@@ -129,7 +146,8 @@ test("the route previews without writing and revalidates the target and the exac
   const result = await request({ revision: updatedPreview.body.revision });
   assert.equal(result.body.imported, 1);
   assert.equal(writes[0].store_id, "cl");
-  assert.equal(writes[0].seller_sku, "CL8006");
+  assert.equal(writes[0].seller_sku, "CL535B");
+  assert.equal(writes.length, 1);
   assert.equal(writes[0].nm_id, 200);
   assert.equal(writes[0].product_cost_cny, 51);
 });

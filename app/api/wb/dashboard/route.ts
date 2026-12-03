@@ -921,7 +921,7 @@ async function loadBalance(token: string, storeId: string, forceRefresh = false,
   });
 }
 
-async function loadCards(token: string, storeId: string, forceRefresh = false, diagnostics?: SyncDiagnostics) {
+export async function loadCards(token: string, storeId: string, forceRefresh = false, diagnostics?: SyncDiagnostics) {
   const cacheKey = scopedStoreKey(storeId, "cards");
   const memory = cardsCache.get(storeId);
   if (!forceRefresh && memory && memory.expiresAt > Date.now()) return memory.value;
