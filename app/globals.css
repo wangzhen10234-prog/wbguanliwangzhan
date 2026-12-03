@@ -187,6 +187,23 @@ td small { margin-top:3px; color:#b0abb5; font-size:7px; }
 .modal-note { display:flex; gap:8px; margin-top:16px; padding:11px 12px; border-radius:9px; color:#6c637a; background:#f4f0ff; font-size:9px; line-height:1.5; }.modal-note b { flex:0 0 auto; color:#6549d0; }
 .modal-actions { display:flex; justify-content:flex-end; gap:9px; margin-top:22px; }.modal-actions button { height:37px; padding:0 15px; border-radius:9px; font-size:10px; font-weight:650; }.modal-actions .secondary { color:#6b6572; border:1px solid #e5e1e8; background:#fff; }.modal-actions .primary { color:#fff; border:0; background:#7357e8; }
 
+.product-import-dialog{position:fixed;inset:0;margin:auto;width:min(620px,calc(100vw - 28px));max-height:calc(100dvh - 28px);padding:0;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:var(--ink);box-shadow:0 20px 64px #1f15364d;font-size:13px}
+.product-import-dialog[open]{display:flex;flex-direction:column}
+.product-import-dialog::backdrop{background:#1f15365e}
+.product-import-dialog header,.product-import-dialog footer{padding:16px 20px}
+.product-import-dialog h2{margin:0 0 8px;font-size:19px;font-weight:750}
+.product-import-dialog p{margin:0 0 9px;color:#665d71;line-height:1.6}
+.product-import-dialog .product-import-target{color:var(--purple-dark)}
+.product-import-option{display:flex;align-items:center;gap:8px;line-height:1.5}
+.product-import-option input{accent-color:var(--purple-dark)}
+.product-import-results{overflow:auto;min-height:0;padding:14px 20px;border-block:1px solid var(--line)}
+.product-import-results summary{padding:7px 0;cursor:pointer;color:var(--purple-dark);font-weight:650}
+.product-import-results ul{display:grid;gap:6px;margin:0 0 6px;padding:0;list-style:none}
+.product-import-results li{display:grid;gap:3px;padding:8px 10px;border-radius:8px;background:#f8f6fc;overflow-wrap:anywhere}
+.product-import-results li span{color:#665d71;line-height:1.6}
+.product-import-dialog .product-import-error{color:#a52d43}
+.product-import-dialog footer{display:flex;justify-content:flex-end;gap:8px}
+
 /* Product analysis */
 .product-side-summary { display:grid; gap:4px; margin:22px 8px; padding:14px; border:1px solid #ece8f0; border-radius:11px; background:#faf9fc; }
 .product-side-summary span { color:#a49faa; font-size:8px; font-weight:700; letter-spacing:.08em; }

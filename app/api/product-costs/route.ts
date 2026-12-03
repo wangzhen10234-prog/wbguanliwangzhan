@@ -4,6 +4,7 @@ import { getDb } from "../../../db";
 import { productCostDeletions, productCosts, wbSyncSnapshots } from "../../../db/schema";
 import { normalizeProductSku } from "../../_lib/product-cost-aliases";
 import { matchesProductDeletion, productDeletionIdentity } from "../../_lib/product-deletions";
+import { planProductRegisterImport, type ImportProduct } from "../../_lib/product-register-import";
 import { persistenceBackend, readSyncSnapshot, supabaseRestRequest, writeSyncSnapshot } from "../../_lib/server-persistence";
 import { DEFAULT_STOREFRONT_ID } from "../../_lib/storefronts";
 import { requestedStorefront } from "../../_lib/server-storefront";
@@ -95,28 +96,12 @@ type RestorePayload = {
   nmId?: unknown;
 };
 
-type ImportProductPayload = {
-  sellerSku?: unknown;
-  nmId?: unknown;
-  imageUrl?: unknown;
-};
-
 type ImportMatchedPayload = {
   action?: unknown;
-  sourceStoreId?: unknown;
+  expectedStoreId?: unknown;
+  includePricing?: unknown;
+  revision?: unknown;
   products?: unknown;
-};
-
-const STORE_PRODUCT_IMPORT_ALIASES: Record<string, string> = {
-  xb: "xzhiwujiab",
-  xw: "xzhiwujiaw",
-  yijiab: "yib",
-  yijiabl: "yic",
-  yijiah: "yig",
-  "810b": "810h",
-  "603w": "603",
-  "806": "8006",
-  sbd5: "cwljd",
 };
 
 function json(body: unknown, status = 200) {
@@ -145,105 +130,20 @@ function imageUrlField(value: unknown) {
   }
 }
 
-function importProductKey(value: unknown) {
-  return stringField(value, 120)
-    .toLocaleLowerCase()
-    .replace(/^(cl|wz)/, "")
-    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
-}
-
-function importSourceKey(value: unknown) {
-  const key = importProductKey(value);
-  return STORE_PRODUCT_IMPORT_ALIASES[key] ?? key;
-}
-
-function normalizeImportProducts(value: unknown) {
+function normalizeImportProducts(value: unknown): ImportProduct[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 500) throw new Error("IMPORT_PRODUCTS_INVALID");
-  const seen = new Set<string>();
+  const seenSkus = new Set<string>();
+  const seenIds = new Set<number>();
   return value.map((entry) => {
-    const product = (entry && typeof entry === "object" ? entry : {}) as ImportProductPayload;
+    const product = (entry && typeof entry === "object" ? entry : {}) as { sellerSku?: unknown; nmId?: unknown };
     const sellerSku = stringField(product.sellerSku, 120);
-    const nmId = Math.trunc(numericField(product.nmId, Number.MAX_SAFE_INTEGER));
-    const imageUrl = imageUrlField(product.imageUrl);
+    const nmId = Number(product.nmId);
     const key = normalizeProductSku(sellerSku);
-    if (!sellerSku || !key || !nmId || seen.has(key)) throw new Error("IMPORT_PRODUCTS_INVALID");
-    seen.add(key);
-    return { sellerSku, nmId, imageUrl };
+    if (!key || !Number.isSafeInteger(nmId) || nmId <= 0 || seenSkus.has(key) || seenIds.has(nmId)) throw new Error("IMPORT_PRODUCTS_INVALID");
+    seenSkus.add(key);
+    seenIds.add(nmId);
+    return { sellerSku, nmId };
   });
-}
-
-function hasEnteredProductDetails(row: ProductCostRow) {
-  return Boolean(
-    row.internalSku
-    || row.category
-    || row.specification
-    || row.notes
-    || row.lengthCm
-    || row.widthCm
-    || row.heightCm
-    || row.weightG
-    || row.productCostRub
-    || row.productCostCny
-    || row.handlingFeeCny
-    || row.lastMileFeeCny
-    || row.commissionRate
-    || row.adRate
-    || row.activityDiscountRate
-    || row.returnLossRate
-    || row.referencePriceCny
-    || row.targetMarginRate
-  );
-}
-
-function buildMatchedImport(
-  sourceRows: ProductCostRow[],
-  targetRows: ProductCostRow[],
-  targetProducts: ReturnType<typeof normalizeImportProducts>,
-  targetStoreId: string,
-  sourceStoreId: string,
-) {
-  const existingBySku = new Map(targetRows.map((row) => [normalizeProductSku(row.sellerSku), row]));
-  const existingByNmId = new Map(targetRows.filter((row) => row.nmId).map((row) => [row.nmId as number, row]));
-  const sourcePrefix = sourceStoreId.toLocaleLowerCase();
-  const now = new Date().toISOString();
-  const values: ProductCostValue[] = [];
-  const matches: Array<{ sellerSku: string; nmId: number; sourceSellerSku: string }> = [];
-  const unmatched: Array<{ sellerSku: string; nmId: number }> = [];
-  const skipped: Array<{ sellerSku: string; nmId: number; reason: string }> = [];
-
-  for (const product of targetProducts) {
-    const existing = existingBySku.get(normalizeProductSku(product.sellerSku)) ?? existingByNmId.get(product.nmId);
-    if (existing && hasEnteredProductDetails(existing)) {
-      skipped.push({ sellerSku: product.sellerSku, nmId: product.nmId, reason: "目标商品已有详情" });
-      continue;
-    }
-
-    const wantedKey = importSourceKey(product.sellerSku);
-    const candidates = sourceRows.filter((row) => importProductKey(row.sellerSku) === wantedKey);
-    candidates.sort((left, right) => {
-      const leftPreferred = left.sellerSku.toLocaleLowerCase().startsWith(sourcePrefix) ? 1 : 0;
-      const rightPreferred = right.sellerSku.toLocaleLowerCase().startsWith(sourcePrefix) ? 1 : 0;
-      return rightPreferred - leftPreferred || left.sortOrder - right.sortOrder;
-    });
-    const source = candidates[0];
-    if (!source) {
-      unmatched.push({ sellerSku: product.sellerSku, nmId: product.nmId });
-      continue;
-    }
-
-    values.push({
-      ...source,
-      storeId: targetStoreId,
-      sellerSku: product.sellerSku,
-      nmId: product.nmId,
-      imageUrl: product.imageUrl || source.imageUrl,
-      createdAt: existing?.createdAt || now,
-      updatedAt: now,
-    });
-    matches.push({ sellerSku: product.sellerSku, nmId: product.nmId, sourceSellerSku: source.sellerSku });
-  }
-
-  return { values, matches, unmatched, skipped };
 }
 
 function normalizePayload(payload: CostPayload, storeId: string): typeof productCosts.$inferInsert {
@@ -577,30 +477,6 @@ async function supabaseRestore(request: Request, body: RestorePayload) {
   return json({ restored: true, restoredMarkers: matches.length });
 }
 
-async function supabaseImportMatched(request: Request, body: ImportMatchedPayload) {
-  if (body.action !== "importMatchedProducts") return json({ error: "不支持的产品导入操作" }, 400);
-  const store = await requestedStorefront(request, env);
-  const sourceStoreId = stringField(body.sourceStoreId, 80);
-  if (!sourceStoreId || sourceStoreId === store.id) return json({ error: "来源店铺与目标店铺无效" }, 400);
-  const targetProducts = normalizeImportProducts(body.products);
-  await separateSecondarySupabaseProductRegister(sourceStoreId);
-  const [sourceRows, targetRows] = await Promise.all([
-    supabaseProductRows(sourceStoreId),
-    supabaseProductRows(store.id),
-  ]);
-  if (sourceRows.length === 0) return json({ error: "来源店铺没有可对应的产品详情" }, 404);
-  const result = buildMatchedImport(sourceRows, targetRows, targetProducts, store.id, sourceStoreId);
-  const rows = await supabaseUpsertProducts(result.values);
-  return json({
-    imported: rows.length,
-    matched: result.matches,
-    unmatched: result.unmatched,
-    skipped: result.skipped,
-    activeStoreId: store.id,
-    sourceStoreId,
-  });
-}
-
 function d1UpsertProduct(db: ReturnType<typeof getDb>, value: ProductCostValue) {
   return db.insert(productCosts).values(value).onConflictDoUpdate({
     target: [productCosts.storeId, productCosts.sellerSku],
@@ -635,33 +511,41 @@ function d1UpsertProduct(db: ReturnType<typeof getDb>, value: ProductCostValue) 
 export async function POST(request: Request) {
   try {
     const body = await request.json() as ImportMatchedPayload;
-    if (persistenceBackend() === "supabase") return await supabaseImportMatched(request, body);
-    if (body.action !== "importMatchedProducts") return json({ error: "不支持的产品导入操作" }, 400);
+    if (body?.action !== "importMatchedProducts") return json({ error: "不支持的产品导入操作" }, 400);
     const store = await requestedStorefront(request, env);
-    const sourceStoreId = stringField(body.sourceStoreId, 80);
-    if (!sourceStoreId || sourceStoreId === store.id) return json({ error: "来源店铺与目标店铺无效" }, 400);
-    const targetProducts = normalizeImportProducts(body.products);
-    const db = getDb();
-    await separateSecondaryProductRegister(db, sourceStoreId);
-    const [sourceRows, targetRows] = await Promise.all([
-      db.select().from(productCosts).where(eq(productCosts.storeId, sourceStoreId)).orderBy(asc(productCosts.sortOrder), asc(productCosts.sellerSku)),
-      db.select().from(productCosts).where(eq(productCosts.storeId, store.id)).orderBy(asc(productCosts.sortOrder), asc(productCosts.sellerSku)),
+    if (body.expectedStoreId !== store.id) return json({ error: "当前店铺已切换，请刷新后重新预览" }, 409);
+    if (store.id === DEFAULT_STOREFRONT_ID) return json({ error: "1 号店是产品资料来源，请在目标店铺执行导入" }, 400);
+
+    const products = normalizeImportProducts(body.products);
+    const supabase = persistenceBackend() === "supabase";
+    const db = supabase ? null : getDb();
+    const rowsForStore = (id: string) => db ? db.select().from(productCosts).where(eq(productCosts.storeId, id)) : supabaseProductRows(id);
+    const deletionsForStore = (id: string) => db ? db.select().from(productCostDeletions).where(eq(productCostDeletions.storeId, id)) : supabaseDeletionRows(id);
+    const [primaryRows, targetRows, primaryDeletions, targetDeletions] = await Promise.all([
+      rowsForStore(DEFAULT_STOREFRONT_ID), rowsForStore(store.id),
+      deletionsForStore(DEFAULT_STOREFRONT_ID), deletionsForStore(store.id),
     ]);
-    if (sourceRows.length === 0) return json({ error: "来源店铺没有可对应的产品详情" }, 404);
-    const result = buildMatchedImport(sourceRows, targetRows, targetProducts, store.id, sourceStoreId);
-    if (result.values.length > 0) await db.batch(result.values.map((value) => d1UpsertProduct(db, value)));
-    return json({
-      imported: result.values.length,
-      matched: result.matches,
-      unmatched: result.unmatched,
-      skipped: result.skipped,
-      activeStoreId: store.id,
-      sourceStoreId,
-    });
+    const primary = primaryRows.filter((row) => !matchesProductDeletion({ sku: row.sellerSku, nmId: row.nmId }, primaryDeletions));
+    if (!primary.length) return json({ error: "1 号店没有可导入的产品详情" }, 404);
+    const includePricing = body.includePricing === true;
+    const { values, targetVersions, ...preview } = planProductRegisterImport(primary, targetRows, products, targetDeletions, includePricing);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([store.id, includePricing, preview, targetVersions])));
+    const revision = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const result = { ...preview, activeStoreId: store.id, targetName: store.name, revision };
+    if (body.revision === undefined) return json(result);
+    if (body.revision !== revision) return json({ error: "产品资料已变化，请重新预览后确认" }, 409);
+
+    const now = new Date().toISOString();
+    const writes = values.map((value) => ({ ...value, storeId: store.id, updatedAt: now }));
+    if (db && writes.length) {
+      const [first, ...remaining] = writes.map((value) => d1UpsertProduct(db, value));
+      await db.batch([first, ...remaining]);
+    } else if (!db) {
+      await supabaseUpsertProducts(writes);
+    }
+    return json({ ...result, imported: writes.length });
   } catch (error) {
-    if (error instanceof Error && error.message === "IMPORT_PRODUCTS_INVALID") return json({ error: "目标店铺商品列表无效，未执行导入" }, 400);
-    if (error instanceof Error && error.message === "IMAGE_URL_INVALID") return json({ error: "目标商品图片链接无效，未执行导入" }, 400);
-    if (error instanceof Error && error.message === "NUMERIC_FIELD_INVALID") return json({ error: "目标商品 ID 无效，未执行导入" }, 400);
+    if (error instanceof Error && error.message === "IMPORT_PRODUCTS_INVALID") return json({ error: "目标店铺商品列表有无效或重复的编号，未执行导入" }, 400);
     return databaseError(error);
   }
 }
